@@ -24,18 +24,18 @@ WINDOW_HEIGHT = 700
 SIDEBAR_WIDTH_RATIO = 0.3
 BAR_WIDTH_RATIO = 0.05
 COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
-IMAGES = {}
+IMAGES, ORIGINALS = {}, {}
 LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
 
 
 def load_images(sq_size):
-    """טוען ומתאים את גודל הכלים לרזולוציה הנוכחית"""
+    """מתאים את הכלים לגודל המשבצת הנוכחי, מתוך תמונות המקור שנטענות פעם אחת"""
     pieces = ['wp', 'wr', 'wn', 'wb', 'wq', 'wk', 'bp', 'br', 'bn', 'bb', 'bq', 'bk']
-    size = int(sq_size)
     for piece in pieces:
-        img = pygame.image.load(f"images/{piece}.png")
-        IMAGES[piece] = pygame.transform.smoothscale(img, (size, size))
+        if piece not in ORIGINALS:
+            ORIGINALS[piece] = pygame.image.load(f"images/{piece}.png").convert_alpha()
+        IMAGES[piece] = pygame.transform.smoothscale(ORIGINALS[piece], (sq_size, sq_size))
 
 
 def draw_board(screen, sq_size, offset_x):
@@ -75,7 +75,7 @@ def draw_coordinates(screen, sq_size, offset_x, flipped):
         screen.blit(txt, (offset_x + 2, r * sq_size + 2))
     for c in range(8):
         txt = font.render(chess.FILE_NAMES[7 - c if flipped else c], True, color)
-        screen.blit(txt, (offset_x + c * sq_size + sq_size - 12, sq_size * 8 - 18))
+        screen.blit(txt, txt.get_rect(bottomright=(offset_x + (c + 1) * sq_size - 3, sq_size * 8 - 1)))
 
 
 def draw_influence_and_threats(screen, board, sq_size, offset_x, flipped):
@@ -219,12 +219,12 @@ def main():
     pygame.init()
     is_fullscreen = False
     screen = pygame.display.set_mode((WINDOW_HEIGHT + int(WINDOW_HEIGHT * 0.4), WINDOW_HEIGHT), pygame.RESIZABLE)
-    load_images(WINDOW_HEIGHT // 8)
+    images_size = None
 
     game = chess.pgn.Game()
     node = game
     board = node.board()
-    ui_settings = {"Eval Bar": True, "Best Move": True, "Heat Map": True}
+    ui_settings = {"Eval Bar": True, "Best Move": True, "Heat Map": False}
     score_val, best_move = 0.0, None
     last_move_time, move_delay = 0, 180
     selected_square = None
@@ -328,7 +328,10 @@ def main():
     running = True
     while running:
         win_w, win_h = screen.get_size()
-        sq_size = win_h // 8
+        sq_size = max(1, win_h // 8)
+        if sq_size != images_size:  # כל שינוי גודל: F, הכפתור הירוק של המק או גרירת החלון
+            load_images(sq_size)
+            images_size = sq_size
         board_w = sq_size * 8
         bar_w = int(win_h * BAR_WIDTH_RATIO) if ui_settings["Eval Bar"] else 0
         sidebar_w = int(win_h * SIDEBAR_WIDTH_RATIO)
@@ -346,7 +349,6 @@ def main():
                                                      pygame.FULLSCREEN) if is_fullscreen else pygame.display.set_mode(
                         (WINDOW_HEIGHT + 250, WINDOW_HEIGHT), pygame.RESIZABLE)
                     pygame.display.flip()
-                    load_images(screen.get_height() // 8)
                 if event.key == pygame.K_v:
                     try:
                         g = chess.pgn.read_game(io.StringIO(pyperclip.paste().strip()))
@@ -464,7 +466,7 @@ def main():
             pygame.draw.rect(screen, (240, 240, 240), (ui_x, 0 if flipped else win_h * (1 - chance), bar_w, win_h * chance))
             st = f"{score_val:+.1f}" if abs(score_val) < 10 else f"M{int(abs(score_val))}"
             txt = pygame.font.SysFont("Arial", int(win_h * 0.018), True).render(st, True, (120, 120, 120))
-            screen.blit(txt, (ui_x + 2, win_h - 20))
+            screen.blit(txt, (ui_x + 2, win_h - txt.get_height() - 2))
             ui_x += bar_w
 
         # שעונים: היריב למעלה ומי שלמטה בלוח למטה, רק אם יש זמנים ב-PGN
