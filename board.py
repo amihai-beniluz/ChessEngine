@@ -10,7 +10,7 @@ import threading
 
 from engine_utils import get_engine_path, open_engine
 from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
-                         player_color, report_row)
+                         clocks_at, format_clock, player_color, report_row)
 
 # תיקון רזולוציה למסכי DPI גבוה (Windows)
 try:
@@ -127,7 +127,26 @@ def draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped, color=LI
     screen.blit(surf, (0, 0))
 
 
-def draw_report_banner(screen, mistake, status, start_x, width, height):
+def draw_clock(screen, name, clock, active, rect):
+    """שעון של שחקן אחד: שם, זמן המסע האחרון והזמן שנותר"""
+    left, spent = clock
+    bg, fg = ((235, 235, 235), (20, 20, 20)) if active else ((70, 70, 70), (210, 210, 210))
+    pygame.draw.rect(screen, bg, rect, border_radius=6)
+    big = pygame.font.SysFont("Arial", int(rect.height * 0.55), bold=True)
+    small = pygame.font.SysFont("Arial", int(rect.height * 0.32))
+    time_s = big.render(format_clock(left), True, fg)
+    time_r = time_s.get_rect(midright=(rect.right - 8, rect.centery))
+    screen.blit(time_s, time_r)
+    room = time_r.left - rect.left - 14
+    if small.size(name)[0] > room:
+        while name and small.size(name + "...")[0] > room: name = name[:-1]
+        name += "..."
+    screen.blit(small.render(name, True, fg), (rect.left + 8, rect.top + int(rect.height * 0.12)))
+    if spent is not None:
+        screen.blit(small.render(f"move: {spent:.1f}s", True, fg), (rect.left + 8, rect.top + int(rect.height * 0.52)))
+
+
+def draw_report_banner(screen, mistake, status, start_x, width, height, y):
     """מציג את הטעות הנוכחית ואת מצב הניתוח מעל רשימת המהלכים; מחזיר את ה-y שמתחתיהם"""
     font = pygame.font.SysFont("Arial", int(height * 0.024), bold=True)
     lines = []
@@ -145,14 +164,13 @@ def draw_report_banner(screen, mistake, status, start_x, width, height):
                 line = joined
         lines.append((line, color))
     lines += [(line, (120, 180, 255)) for line in status.splitlines()]
-    y = 15
     for text, color in lines:
         screen.blit(font.render(text, True, color), (start_x + 15, y))
         y += font.get_linesize() + 2
     return y + 8 if lines else y
 
 
-def draw_move_list(screen, board, start_x, width, height, mistake=None, status=""):
+def draw_move_list(screen, board, start_x, width, height, mistake=None, status="", margin=0):
     pygame.draw.rect(screen, (45, 45, 45), (start_x, 0, width, height))
     font = pygame.font.SysFont("Segoe UI", int(height * 0.025))
     temp_b = chess.Board()
@@ -166,9 +184,10 @@ def draw_move_list(screen, board, start_x, width, height, mistake=None, status="
         else:
             lines.append(curr + f" {san}"); curr = ""
     if curr: lines.append(curr)
-    top = draw_report_banner(screen, mistake, status, start_x, width, height)
+    # margin: מקום לשעון מעל הרשימה ולשעון מתחתיה
+    top = draw_report_banner(screen, mistake, status, start_x, width, height, 15 + margin)
     # רק מה שנכנס מעל הצ'קבוקסים
-    max_lines = max(1, (height - 130 - top) // (height // 25))
+    max_lines = max(1, (height - 130 - margin - top) // (height // 25))
     for idx, text in enumerate(lines[-max_lines:]):
         txt_s = font.render(text, True, (200, 200, 200))
         screen.blit(txt_s, (start_x + 15, top + idx * (height // 25)))
@@ -430,7 +449,17 @@ def main():
             screen.blit(txt, (ui_x + 2, win_h - 20))
             ui_x += bar_w
 
-        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status)
+        # שעונים: היריב למעלה ומי שלמטה בלוח למטה, רק אם יש זמנים ב-PGN
+        first = game.next()
+        has_clocks = first is not None and first.clock() is not None
+        clock_h = int(win_h * 0.065)
+        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status, clock_h if has_clocks else 0)
+        if has_clocks:
+            clocks = clocks_at(node)
+            for color, y in ((flipped, 10), (not flipped, win_h - 130 - clock_h)):
+                name = game.headers.get("White" if color == chess.WHITE else "Black", "?")
+                rect = pygame.Rect(ui_x + 10, y, sidebar_w - 20, clock_h)
+                draw_clock(screen, name, clocks[color], board.turn == color, rect)
 
         # Checkboxes Draw
         cb_y = win_h - 120

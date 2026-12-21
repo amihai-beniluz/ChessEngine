@@ -55,6 +55,9 @@ cp stockfish /path/to/ChessEngine/engine/
 The board is shown from the side I played. Pasting another game, or closing the board, before the
 analysis ends cancels it, and that game is not saved.
 
+If the PGN has clock times, both clocks are shown next to the board for the current position, with the
+time each player spent on their last move. The side to move is highlighted.
+
 On a mistake, the purple arrow is the best move from the report. The green arrow is the live engine.
 
 ## Game report

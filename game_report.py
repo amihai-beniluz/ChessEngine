@@ -147,17 +147,41 @@ def format_clock(seconds):
     return f"{hours}:{minutes:02}:{sec:02}" if hours else f"{minutes}:{sec:02}"
 
 
-def move_time(path, i, time_control):
-    """Seconds spent on the move leading to path[i], or None if it cannot be known."""
-    control = re.fullmatch(r"(\d+)(?:\+(\d+))?", time_control)    # daily games ("1/86400") do not match
-    clock = path[i].clock()
+def parse_time_control(text):
+    """(base, increment) in seconds, or None for daily games ("1/86400") and unknown controls."""
+    m = re.fullmatch(r"(\d+)(?:\+(\d+))?", text)
+    return (int(m[1]), int(m[2] or 0)) if m else None
+
+
+def move_time(node, time_control):
+    """Seconds spent on the move leading to `node`, or None if it cannot be known."""
+    control, clock = parse_time_control(time_control), node.clock()
     if not control or clock is None:
         return None
-    before = path[i - 2].clock() if i > 2 else int(control[1])
+    previous = node.parent.parent       # the same player's previous move
+    before = previous.clock() if previous and previous.parent else control[0]
     if before is None:
         return None
-    spent = before + int(control[2] or 0) - clock
+    spent = before + control[1] - clock
     return round(spent, 1) if spent > -0.05 else None
+
+
+def clocks_at(node):
+    """{color: (clock left, time spent on the last move)} at a position; None where unknown.
+
+    Moves without a clock (such as ones tried on the board) keep the last known times.
+    """
+    time_control = node.game().headers.get("TimeControl", "")
+    control = parse_time_control(time_control)
+    clocks = {}
+    while node.parent is not None and len(clocks) < 2:
+        mover = not node.turn()
+        if mover not in clocks and node.clock() is not None:
+            clocks[mover] = (node.clock(), move_time(node, time_control))
+        node = node.parent
+    for color in chess.COLORS:
+        clocks.setdefault(color, (control[0] if control else None, None))
+    return clocks
 
 
 def has_mate(score):
@@ -228,7 +252,7 @@ def analyze_game(game, player, engine, time_limit=DEFAULT_TIME, end=None, on_pro
             if mistake:
                 mistake.reply_san = board.san(best) if best else ""
                 mistake.clock_left = node.clock()
-                mistake.time_spent = move_time(path, i, game.headers.get("TimeControl", ""))
+                mistake.time_spent = move_time(node, game.headers.get("TimeControl", ""))
                 report.mistakes.append(mistake)
         evals.append(centipawns(score))
         prev_score, prev_best = score, best

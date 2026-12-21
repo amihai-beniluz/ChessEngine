@@ -105,17 +105,28 @@ class AnalyzeTest(unittest.TestCase):
         self.assertIn("-12.0 → -M2", report.key_move)
 
     def test_move_times(self):
-        def path(game):
-            return [game, *game.mainline()]
         with open(os.path.join(HERE, "sample_clock.pgn")) as f:
-            nodes = path(chess.pgn.read_game(f))
-        for i in range(1, len(nodes)):      # Chess.com also gives the time itself, in tenths of a second
-            tenths = int(re.search(r"timestamp\s+(\d+)", nodes[i].comment)[1])
-            self.assertAlmostEqual(gr.move_time(nodes, i, "600"), tenths / 10, places=1)
-        nodes = path(load("1. e4 {[%clk 0:03:01]} e5 {[%clk 0:02:59]} 2. Nf3 {[%clk 0:02:53]} a6 *"))
-        self.assertEqual([gr.move_time(nodes, i, "180+2") for i in (1, 2, 3, 4)], [1, 3, 10, None])
-        self.assertIsNone(gr.move_time(nodes, 1, "1/86400"))
+            nodes = list(chess.pgn.read_game(f).mainline())
+        for node in nodes:      # Chess.com also gives the time itself, in tenths of a second
+            tenths = int(re.search(r"timestamp\s+(\d+)", node.comment)[1])
+            self.assertAlmostEqual(gr.move_time(node, "600"), tenths / 10, places=1)
+        nodes = list(load("1. e4 {[%clk 0:03:01]} e5 {[%clk 0:02:59]} 2. Nf3 {[%clk 0:02:53]} a6 *").mainline())
+        self.assertEqual([gr.move_time(n, "180+2") for n in nodes], [1, 3, 10, None])
+        self.assertIsNone(gr.move_time(nodes[0], "1/86400"))
         self.assertEqual([gr.format_clock(s) for s in (592.5, 8.4, 3725, None)], ["9:52", "0:08", "1:02:05", "-"])
+
+    def test_clocks_at_position(self):
+        with open(os.path.join(HERE, "sample_clock.pgn")) as f:
+            game = chess.pgn.read_game(f)
+        white, black = chess.WHITE, chess.BLACK
+        self.assertEqual(gr.clocks_at(game), {white: (600, None), black: (600, None)})
+        self.assertEqual(gr.clocks_at(game.next()), {white: (599.5, 0.5), black: (600, None)})
+        end = {white: (414.1, 0.2), black: (456, 4.3)}
+        self.assertEqual(gr.clocks_at(game.end()), end)
+        before_last = game.end().parent
+        tried = before_last.add_variation(next(iter(before_last.board().legal_moves)))
+        self.assertEqual(gr.clocks_at(tried), gr.clocks_at(before_last))
+        self.assertEqual(gr.clocks_at(sample()), {white: (None, None), black: (None, None)})
 
     def test_no_errors(self):
         game = load('[White "Amihai26"]\n[Black "x"]\n\n1. e4 *')
