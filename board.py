@@ -2,6 +2,8 @@ import pygame
 import chess
 import chess.pgn
 import io
+import os
+import sys
 import pyperclip
 import ctypes
 import chess.engine
@@ -122,11 +124,16 @@ def draw_move_list(screen, board, start_x, width, height):
 
 
 def main():
-    engine_path = r"stockfish-windows-x86-64-avx2\stockfish\stockfish-windows-x86-64-avx2.exe"
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    if sys.platform == "win32":
+        engine_path = os.path.join(base_dir, "stockfish-windows-x86-64-avx2", "stockfish",
+                                   "stockfish-windows-x86-64-avx2.exe")
+    else:
+        engine_path = os.path.join(base_dir, "engine", "stockfish")
     try:
         engine = chess.engine.SimpleEngine.popen_uci(engine_path)
-    except:
-        return print("Engine Error")
+    except Exception as e:
+        return print(f"Engine Error: {engine_path}: {e!r}")
 
     pygame.init()
     is_fullscreen = False
