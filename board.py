@@ -5,6 +5,7 @@ import io
 import pyperclip
 import ctypes
 import chess.engine
+import functools
 import math
 import threading
 
@@ -24,7 +25,7 @@ SIDEBAR_WIDTH_RATIO = 0.3
 BAR_WIDTH_RATIO = 0.05
 COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES = {}
-LIVE_ARROW, REPORT_ARROW = (0, 180, 0, 150), (150, 60, 220, 180)
+LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
 
 
@@ -109,22 +110,38 @@ def draw_influence_and_threats(screen, board, sq_size, offset_x, flipped):
             pygame.draw.rect(screen, t_color, (x, y, sq_size, sq_size), 3 if not is_prot else 2)
 
 
+@functools.lru_cache(maxsize=64)
+def arrow_surface(dx, dy, sq_size, color):
+    """חץ חלק כצורה אחת, ממרכז משבצת למרכז משבצת אחרת; מחזיר את המשטח ואת מיקום מרכז המוצא בו"""
+    scale = 4  # מציירים בגדול ומקטינים, כדי שהקצוות יהיו חלקים
+    pad = sq_size // 2
+    w, h = abs(dx) + 2 * pad, abs(dy) + 2 * pad
+    origin = (pad + max(0, -dx), pad + max(0, -dy))
+    length = math.hypot(dx, dy)
+    ux, uy = dx / length, dy / length
+
+    def point(along, side):
+        return ((origin[0] + ux * along - uy * side) * scale, (origin[1] + uy * along + ux * side) * scale)
+
+    half, head_half, head_len = sq_size * 0.085, sq_size * 0.21, sq_size * 0.36
+    start, tip = sq_size * 0.3, length + sq_size * 0.08
+    neck = tip - head_len
+    # רקע שקוף באותו צבע, כדי שלא תיווצר מסגרת כהה בהקטנה
+    big = pygame.Surface((w * scale, h * scale), pygame.SRCALPHA)
+    big.fill((*color[:3], 0))
+    pygame.draw.circle(big, color, point(start, 0), half * scale)
+    pygame.draw.polygon(big, color, [point(start, -half), point(neck, -half), point(neck, -head_half), point(tip, 0),
+                                     point(neck, head_half), point(neck, half), point(start, half)])
+    return pygame.transform.smoothscale(big, (w, h)), origin
+
+
 def draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped, color=LIVE_ARROW):
     if not best_move: return
-
-    def get_c(sq):
-        x, y = square_pos(sq, sq_size, offset_x, flipped)
-        return x + sq_size // 2, y + sq_size // 2
-
-    p1, p2 = get_c(best_move.from_square), get_c(best_move.to_square)
-    surf = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
-    pygame.draw.line(surf, color, p1, p2, 8)
-    angle = math.atan2(p1[1] - p2[1], p2[0] - p1[0])
-    a_size = 20
-    head = [p2, (p2[0] + a_size * math.cos(angle + 2.6), p2[1] - a_size * math.sin(angle + 2.6)),
-            (p2[0] + a_size * math.cos(angle - 2.6), p2[1] - a_size * math.sin(angle - 2.6))]
-    pygame.draw.polygon(surf, color, head)
-    screen.blit(surf, (0, 0))
+    x1, y1 = square_pos(best_move.from_square, sq_size, offset_x, flipped)
+    x2, y2 = square_pos(best_move.to_square, sq_size, offset_x, flipped)
+    if (x1, y1) == (x2, y2): return
+    surf, origin = arrow_surface(x2 - x1, y2 - y1, sq_size, color)
+    screen.blit(surf, (x1 + sq_size // 2 - origin[0], y1 + sq_size // 2 - origin[1]))
 
 
 def draw_clock(screen, name, clock, active, rect):
@@ -420,12 +437,6 @@ def main():
                 screen.blit(sf, square_pos(s, sq_size, offset_x, flipped))
 
         if ui_settings["Heat Map"]: draw_influence_and_threats(screen, board, sq_size, offset_x, flipped)
-        if ui_settings["Best Move"]:
-            if mistake:
-                draw_best_move_arrow(screen, mistake.best_move, sq_size, offset_x, flipped, REPORT_ARROW)
-            else:
-                draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped)
-
         if selected_square is not None:
             sf = pygame.Surface((sq_size, sq_size));
             sf.set_alpha(130);
@@ -437,6 +448,13 @@ def main():
             if piece:
                 name = f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"
                 screen.blit(IMAGES[name], square_pos(square, sq_size, offset_x, flipped))
+
+        # מעל הכלים, כדי שהחץ לא ייחתך
+        if ui_settings["Best Move"]:
+            if mistake:
+                draw_best_move_arrow(screen, mistake.best_move, sq_size, offset_x, flipped, REPORT_ARROW)
+            else:
+                draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped)
 
         # UI Elements
         ui_x = offset_x + board_w
