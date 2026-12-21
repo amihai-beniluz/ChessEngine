@@ -45,12 +45,15 @@ cp stockfish /path/to/ChessEngine/engine/
 | click, click | Move a piece (kept as a side variation, so the game itself is not changed) |
 | ← / → | Previous / next move |
 | ↑ / ↓ | Start / end of the game |
-| `V` | Load a PGN from the clipboard (shown from the side I played) |
+| `V` | Load a PGN from the clipboard, replacing the current game, then analyze it and save it to `games.csv` |
 | `B` or the Flip button | Flip the board |
-| `R` | Analyze the loaded game in the background |
+| `R` | Analyze the loaded game again |
 | `N` / `P` | Next / previous mistake of mine (`??`, `?`, missed mates) |
-| `S` | Save the analyzed game to `games.csv` |
+| `S` | Save again, if the automatic save failed |
 | `F` | Fullscreen |
+
+The board is shown from the side I played. Pasting another game, or closing the board, before the
+analysis ends cancels it, and that game is not saved.
 
 On a mistake, the purple arrow is the best move from the report. The green arrow is the live engine.
 

@@ -144,7 +144,7 @@ def draw_report_banner(screen, mistake, status, start_x, width, height):
             else:
                 line = joined
         lines.append((line, color))
-    if status: lines.append((status, (120, 180, 255)))
+    lines += [(line, (120, 180, 255)) for line in status.splitlines()]
     y = 15
     for text, color in lines:
         screen.blit(font.render(text, True, color), (start_x + 15, y))
@@ -220,37 +220,42 @@ def main():
         except ValueError:
             status = f"No {DEFAULT_PLAYER} in this game"
             return
-        # הניתוח נבדק מול report_job, כך שתוצאה של משחק שהוחלף נזרקת
-        job = {"cancel": threading.Event()}
+        # התוצאה נשמרת ב-job ונאספת בלולאה הראשית, כך שתוצאה של משחק שהוחלף נזרקת
+        job = {"cancel": threading.Event(), "done": threading.Event(), "report": None}
         report, report_job, status = None, job, "Analyzing..."
         g, end = game, game_end
 
         def progress(done, total):
-            nonlocal status
             if job["cancel"].is_set(): raise InterruptedError
-            if report_job is job: status = f"Analyzing... {done}/{total}"
+            job["progress"] = f"Analyzing... {done}/{total}"
 
         def bg():
-            nonlocal report, report_job, status
-            result, message = None, ""
             try:
                 own_engine = open_engine()
                 try:
-                    result = analyze_game(g, DEFAULT_PLAYER, own_engine, DEFAULT_TIME, end, progress)
+                    job["report"] = analyze_game(g, DEFAULT_PLAYER, own_engine, DEFAULT_TIME, end, progress)
                 finally:
                     own_engine.close()
-                message = f"??: {result.blunders}  ?: {result.mistake_count}  ?!: {result.inaccuracies}"
-                if result.missed_mates: message += f"  M: {result.missed_mates}"
             except InterruptedError:
                 pass
             except Exception as e:
                 print(f"Analysis failed: {e!r}")
-                message = "Analysis failed"
-            if report_job is job:
-                report, status, report_job = result, message, None
+            job["done"].set()
 
         job["thread"] = threading.Thread(target=bg, daemon=True)
         job["thread"].start()
+
+    def collect_report():
+        """מעדכן התקדמות; כשהניתוח מסתיים, מציג את הדוח ושומר אותו"""
+        nonlocal report, report_job, status
+        if not report_job["done"].is_set():
+            status = report_job.get("progress", status)
+            return
+        report, report_job = report_job["report"], None
+        if report:
+            save_report()
+        else:
+            status = "Analysis failed"
 
     def jump_to_mistake(step):
         nonlocal node, board, selected_square, status
@@ -274,10 +279,13 @@ def main():
             if not report_job: status = "Press R to analyze first"
             return
         try:
-            status = "Saved to games.csv" if append_row(DEFAULT_CSV, report_row(report)) else "Already in games.csv"
+            saved = "Saved to games.csv" if append_row(DEFAULT_CSV, report_row(report)) else "Already in games.csv"
         except Exception as e:
             print(f"Save failed: {e!r}")
-            status = "Save failed"
+            saved = "Save failed (S to retry)"
+        status = f"??: {report.blunders}  ?: {report.mistake_count}  ?!: {report.inaccuracies}"
+        if report.missed_mates: status += f"  M: {report.missed_mates}"
+        status += f"\n{saved}"
 
     trigger_eval(board)
 
@@ -306,7 +314,9 @@ def main():
                 if event.key == pygame.K_v:
                     try:
                         g = chess.pgn.read_game(io.StringIO(pyperclip.paste().strip()))
-                        if g:
+                        if not g or not g.variations:
+                            status = "No game in the clipboard"  # המשחק שעל הלוח נשאר
+                        else:
                             game = g
                             node = game_end = g.end()
                             board = node.board()
@@ -318,6 +328,11 @@ def main():
                             if report_job: report_job["cancel"].set()
                             report, report_job, status = None, None, ""
                             trigger_eval(board)
+                            if g.errors:
+                                # לא לשמור אוטומטית משחק שנקרא רק בחלקו
+                                status = "PGN has errors, not analyzed"
+                            else:
+                                start_report()
                     except:
                         pass
                 if event.key == pygame.K_b: flipped = not flipped
@@ -370,6 +385,7 @@ def main():
             if keys[pygame.K_LEFT] and node.parent: node = node.parent; board = node.board(); trigger_eval(
                 board); last_move_time = pygame.time.get_ticks()
 
+        if report_job: collect_report()
         mistake = next((m for m in report.key_mistakes if m.node is node), None) if report else None
 
         # --- ציור ---
