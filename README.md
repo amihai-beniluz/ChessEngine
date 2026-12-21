@@ -72,7 +72,10 @@ A file may contain many games. Games already in the CSV are skipped.
   (winning from +2, losing from -2, otherwise equal) counts as `?`.
 - A missed forced mate is counted in `missed_mates`, and as a blunder only if it changed the state.
 - `errors` lists every counted `??` and `?` and every missed mate, separated by ` | `:
-  `FEN: <position before my move>; played: 26...a5??; best: Ng5; reply: <opponent's best reply>; eval: +4.3 → +0.2`
+  `FEN: <position before my move>; played: 26...a5??; best: Ng5; reply: <opponent's best reply>; eval: +4.3 → +0.2; time: 2.0s; clock: 9:52`
+  (`time` is how long I thought, `clock` is what I had left; `-` if the PGN has no clock times)
+- `key_move` is the worst `??`, or the worst `?` if there is none. Evaluations are limited to ±10 when
+  comparing, so a mistake in a lost position does not hide the one that mattered.
 - `mistake_type` and `lesson` are left empty, to fill in by hand.
 
 ## Tests

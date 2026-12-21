@@ -24,6 +24,7 @@ LOCAL_TZ = ZoneInfo("Asia/Jerusalem")
 MATE_SCORE = 10000
 BLUNDER, MISTAKE, INACCURACY = 250, 120, 60
 WINNING = 200
+KEY_MOVE_CAP = 1000     # evals are limited to ±10 when choosing the key move
 
 COLUMNS = ["date", "result", "my_rating", "color", "opening", "blunders", "mistakes", "inaccuracies",
            "mistake_type", "key_move", "lesson", "opponent", "opponent_rating", "termination", "link",
@@ -50,11 +51,20 @@ class Mistake:
     missed_mate: bool = False
     loss: int = 0
     reply_san: str = ""             # the opponent's best reply, empty if the game ended
+    time_spent: Optional[float] = None  # seconds, None if the PGN has no clock times
+    clock_left: Optional[float] = None
 
     @property
     def is_key(self):
         """Worth jumping to on the board: a counted ?? or ?, or a missed mate."""
         return self.missed_mate or (self.counted and self.label in ("??", "?"))
+
+    @property
+    def key_loss(self):
+        """Sort key for the key move: a lost position turning into a mate is not a big loss."""
+        before, after = (max(-KEY_MOVE_CAP, min(KEY_MOVE_CAP, centipawns(s)))
+                         for s in (self.eval_before, self.eval_after))
+        return before - after, self.loss
 
     @property
     def move_text(self):
@@ -69,8 +79,10 @@ class Mistake:
     def error_text(self):
         """One entry of the `errors` column. "|" is reserved for separating entries."""
         missed = " (missed mate)" if self.missed_mate else ""
+        spent = "-" if self.time_spent is None else f"{self.time_spent:.1f}s"
         return (f"FEN: {self.node.board().fen()}; played: {self.move_text}{missed}; best: {self.best_san}; "
-                f"reply: {self.reply_san or '-'}; eval: {self.eval_text}")
+                f"reply: {self.reply_san or '-'}; eval: {self.eval_text}; "
+                f"time: {spent}; clock: {format_clock(self.clock_left)}")
 
 
 @dataclass
@@ -106,7 +118,7 @@ class GameReport:
         for label in ("??", "?"):
             found = [m for m in self.mistakes if m.counted and m.label == label]
             if found:
-                m = max(found, key=lambda x: x.loss)
+                m = max(found, key=lambda x: x.key_loss)
                 return f"{m.move_text} (best: {m.best_san}, {m.eval_text})"
         return ""
 
@@ -125,6 +137,27 @@ def format_eval(score):
         winning = centipawns(score) > 0
         return f"{'+' if winning else '-'}M{abs(score.mate())}"
     return f"{score.score() / 100:+.1f}"
+
+
+def format_clock(seconds):
+    if seconds is None:
+        return "-"
+    minutes, sec = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02}:{sec:02}" if hours else f"{minutes}:{sec:02}"
+
+
+def move_time(path, i, time_control):
+    """Seconds spent on the move leading to path[i], or None if it cannot be known."""
+    control = re.fullmatch(r"(\d+)(?:\+(\d+))?", time_control)    # daily games ("1/86400") do not match
+    clock = path[i].clock()
+    if not control or clock is None:
+        return None
+    before = path[i - 2].clock() if i > 2 else int(control[1])
+    if before is None:
+        return None
+    spent = before + int(control[2] or 0) - clock
+    return round(spent, 1) if spent > -0.05 else None
 
 
 def has_mate(score):
@@ -194,6 +227,8 @@ def analyze_game(game, player, engine, time_limit=DEFAULT_TIME, end=None, on_pro
             mistake = judge_move(path[i - 1], node.move, prev_best, prev_score, score)
             if mistake:
                 mistake.reply_san = board.san(best) if best else ""
+                mistake.clock_left = node.clock()
+                mistake.time_spent = move_time(path, i, game.headers.get("TimeControl", ""))
                 report.mistakes.append(mistake)
         evals.append(centipawns(score))
         prev_score, prev_best = score, best

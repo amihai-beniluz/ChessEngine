@@ -2,6 +2,7 @@
 import csv
 import io
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -78,7 +79,7 @@ class AnalyzeTest(unittest.TestCase):
         self.assertIs(report.mistakes[0].node, game.next().next().next())
         self.assertEqual(gr.report_row(report)["errors"],
                          "FEN: rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2; played: 2...a6??; "
-                         "best: Nc6; reply: Nxe5; eval: -0.3 → -3.3")
+                         "best: Nc6; reply: Nxe5; eval: -0.3 → -3.3; time: -; clock: -")
 
     def test_errors_column_entries(self):
         # an inaccuracy (left out), a counted ?, and a missed mate that ends the game
@@ -91,6 +92,30 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         self.assertIn("played: 2.h3?; best: e4; reply: d5; eval: +0.0 → -1.5", entries[0])
         self.assertIn("played: 3.a4? (missed mate); best: e4; reply: -; eval: +M3 → +9.0", entries[1])
+
+    def test_key_move_ignores_huge_losses_in_lost_positions(self):
+        node, move = chess.pgn.Game(), chess.Move.from_uci("a2a3")
+        def mistake(before, after):
+            return gr.judge_move(node, move, chess.Move.from_uci("e2e4"), before, after)
+        thrown, lost, lost_worse = (mistake(Cp(200), Cp(-30)), mistake(Cp(-1490), Mate(-9)),
+                                    mistake(Cp(-1200), Mate(-2)))
+        report = gr.GameReport(node, "x", chess.WHITE, mistakes=[lost, thrown])
+        self.assertIn("+2.0 → -0.3", report.key_move)
+        report.mistakes = [lost, lost_worse]    # nothing better: fall back to the real loss
+        self.assertIn("-12.0 → -M2", report.key_move)
+
+    def test_move_times(self):
+        def path(game):
+            return [game, *game.mainline()]
+        with open(os.path.join(HERE, "sample_clock.pgn")) as f:
+            nodes = path(chess.pgn.read_game(f))
+        for i in range(1, len(nodes)):      # Chess.com also gives the time itself, in tenths of a second
+            tenths = int(re.search(r"timestamp\s+(\d+)", nodes[i].comment)[1])
+            self.assertAlmostEqual(gr.move_time(nodes, i, "600"), tenths / 10, places=1)
+        nodes = path(load("1. e4 {[%clk 0:03:01]} e5 {[%clk 0:02:59]} 2. Nf3 {[%clk 0:02:53]} a6 *"))
+        self.assertEqual([gr.move_time(nodes, i, "180+2") for i in (1, 2, 3, 4)], [1, 3, 10, None])
+        self.assertIsNone(gr.move_time(nodes, 1, "1/86400"))
+        self.assertEqual([gr.format_clock(s) for s in (592.5, 8.4, 3725, None)], ["9:52", "0:08", "1:02:05", "-"])
 
     def test_no_errors(self):
         game = load('[White "Amihai26"]\n[Black "x"]\n\n1. e4 *')
@@ -122,6 +147,17 @@ class HeaderTest(unittest.TestCase):
         self.assertEqual((info["my_rating"], info["opponent_rating"]), ("1524", "1491"))
         self.assertEqual(info["opening"], "1.d4 d5 2.c3 c5 3.e3 Nc6")
         self.assertEqual((info["date"], info["time"]), ("", ""))
+
+    def test_chess_com_export_with_clock_comments(self):
+        with open(os.path.join(HERE, "sample_clock.pgn")) as f:
+            game = chess.pgn.read_game(f)
+        self.assertEqual((game.errors, game.end().ply()), ([], 97))
+        self.assertTrue(game.end().board().is_checkmate())
+        info = gr.game_info(game, "Amihai26")
+        self.assertEqual((info["date"], info["time"]), ("2026-12-21", "19:20"))
+        self.assertEqual((info["result"], info["termination"], info["my_rating"]), ("הפסד", "מט", "1419"))
+        self.assertEqual(info["opening"], "1.c4 e5 2.e3 Nc6 3.Nc3 d5")
+        self.assertEqual(info["link"], "https://www.chess.com/game/live/190361458836")
 
     def test_terminations(self):
         for text, result, expected in (
