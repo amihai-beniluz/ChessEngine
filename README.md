@@ -1,0 +1,79 @@
+# ChessEngine
+
+A pygame analysis board with a local Stockfish, plus a report that finds the mistakes in my
+Chess.com games and logs every game to `games.csv`. Everything runs locally.
+
+## Setup
+
+Python 3.9 or newer:
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+(The `chess` package is the current name of `python-chess`.)
+
+### Stockfish
+
+Stockfish is not in the repository. Put it here:
+
+| System | Path |
+| --- | --- |
+| macOS / Linux | `engine/stockfish` |
+| Windows | `stockfish-windows-x86-64-avx2\stockfish\stockfish-windows-x86-64-avx2.exe` |
+
+Download it from <https://stockfishchess.org/download/>, or build Stockfish 18 from source
+(this also downloads its neural networks):
+
+```
+git clone --depth 1 --branch sf_18 https://github.com/official-stockfish/Stockfish.git
+cd Stockfish/src
+make -j build ARCH=x86-64-bmi2      # Apple Silicon: ARCH=apple-silicon
+mkdir -p /path/to/ChessEngine/engine
+cp stockfish /path/to/ChessEngine/engine/
+```
+
+## Board
+
+```
+.venv/bin/python board.py
+```
+
+| Key | Action |
+| --- | --- |
+| click, click | Move a piece (kept as a side variation, so the game itself is not changed) |
+| ← / → | Previous / next move |
+| ↑ / ↓ | Start / end of the game |
+| `V` | Load a PGN from the clipboard (shown from the side I played) |
+| `B` or the Flip button | Flip the board |
+| `R` | Analyze the loaded game in the background |
+| `N` / `P` | Next / previous mistake of mine (`??`, `?`, missed mates) |
+| `S` | Save the analyzed game to `games.csv` |
+| `F` | Fullscreen |
+
+On a mistake, the purple arrow is the best move from the report. The green arrow is the live engine.
+
+## Game report
+
+```
+.venv/bin/python game_report.py games.pgn [--player Amihai26] [--time 0.5] [--csv games.csv]
+.venv/bin/python game_report.py --clipboard
+```
+
+A file may contain many games. Games already in the CSV are skipped.
+
+- Evaluations are in pawns from my point of view, for both colors. In `max_eval` and `min_eval` a
+  forced mate is close to ±100.
+- `??` loses at least 2.5, `?` 1.2 and `?!` 0.6. A `??` that did not change the state of the game
+  (winning from +2, losing from -2, otherwise equal) counts as `?`.
+- A missed forced mate is counted in `missed_mates`, and as a blunder only if it changed the state.
+- `mistake_type` and `lesson` are left empty, to fill in by hand.
+
+## Tests
+
+```
+.venv/bin/python -m unittest discover -s tests -v
+```
+
+The sample game runs on the real engine and takes about 30 seconds.

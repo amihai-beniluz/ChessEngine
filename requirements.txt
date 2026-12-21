@@ -1,0 +1,4 @@
+pygame
+chess
+pyperclip
+tzdata; sys_platform == "win32"

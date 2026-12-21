@@ -1,5 +1,6 @@
 .venv/
 __pycache__/
 .DS_Store
-# Built locally; too large for GitHub
+# Stockfish is installed separately (see README.md)
 /engine/
+/stockfish-windows-x86-64-avx2/

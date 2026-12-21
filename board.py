@@ -2,13 +2,15 @@ import pygame
 import chess
 import chess.pgn
 import io
-import os
-import sys
 import pyperclip
 import ctypes
 import chess.engine
 import math
 import threading
+
+from engine_utils import get_engine_path, open_engine
+from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
+                         player_color, report_row)
 
 # תיקון רזולוציה למסכי DPI גבוה (Windows)
 try:
@@ -22,6 +24,8 @@ SIDEBAR_WIDTH_RATIO = 0.3
 BAR_WIDTH_RATIO = 0.05
 COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES = {}
+LIVE_ARROW, REPORT_ARROW = (0, 180, 0, 150), (150, 60, 220, 180)
+LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
 
 
 def load_images(sq_size):
@@ -42,22 +46,41 @@ def draw_board(screen, sq_size, offset_x):
             pygame.draw.rect(screen, (220, 220, 220), rect, 1)
 
 
-def draw_coordinates(screen, sq_size, offset_x):
+def square_pos(square, sq_size, offset_x, flipped):
+    """הפינה השמאלית-עליונה של משבצת על המסך"""
+    col, row = chess.square_file(square), 7 - chess.square_rank(square)
+    if flipped: col, row = 7 - col, 7 - row
+    return offset_x + col * sq_size, row * sq_size
+
+
+def square_at(pos, sq_size, offset_x, flipped):
+    """המשבצת שמתחת לנקודה על המסך, או None"""
+    col, row = (pos[0] - offset_x) // sq_size, pos[1] // sq_size
+    if not (0 <= col < 8 and 0 <= row < 8): return None
+    if flipped: col, row = 7 - col, 7 - row
+    return chess.square(col, 7 - row)
+
+
+def flip_button_rect(ui_x, win_h):
+    w = int(win_h * 0.1)
+    return pygame.Rect(ui_x + int(win_h * SIDEBAR_WIDTH_RATIO) - w - 10, win_h - 122, w, 26)
+
+
+def draw_coordinates(screen, sq_size, offset_x, flipped):
     font = pygame.font.SysFont("Arial", int(sq_size * 0.18), bold=True)
     color = (150, 150, 150)
     for r in range(8):
-        txt = font.render(str(8 - r), True, color)
+        txt = font.render(str(r + 1 if flipped else 8 - r), True, color)
         screen.blit(txt, (offset_x + 2, r * sq_size + 2))
     for c in range(8):
-        txt = font.render(chess.FILE_NAMES[c], True, color)
+        txt = font.render(chess.FILE_NAMES[7 - c if flipped else c], True, color)
         screen.blit(txt, (offset_x + c * sq_size + sq_size - 12, sq_size * 8 - 18))
 
 
-def draw_influence_and_threats(screen, board, sq_size, offset_x):
+def draw_influence_and_threats(screen, board, sq_size, offset_x, flipped):
     C_WHITE, C_BLACK = (100, 149, 237), (240, 128, 128)
     for square in chess.SQUARES:
-        rank, file = chess.square_rank(square), chess.square_file(square)
-        x, y = offset_x + file * sq_size, (7 - rank) * sq_size
+        x, y = square_pos(square, sq_size, offset_x, flipped)
         num_w = len(board.attackers(chess.WHITE, square))
         num_b = len(board.attackers(chess.BLACK, square))
 
@@ -86,14 +109,14 @@ def draw_influence_and_threats(screen, board, sq_size, offset_x):
             pygame.draw.rect(screen, t_color, (x, y, sq_size, sq_size), 3 if not is_prot else 2)
 
 
-def draw_best_move_arrow(screen, board, best_move, sq_size, offset_x):
+def draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped, color=LIVE_ARROW):
     if not best_move: return
 
-    def get_c(sq): return (offset_x + chess.square_file(sq) * sq_size + sq_size // 2,
-                           (7 - chess.square_rank(sq)) * sq_size + sq_size // 2)
+    def get_c(sq):
+        x, y = square_pos(sq, sq_size, offset_x, flipped)
+        return x + sq_size // 2, y + sq_size // 2
 
     p1, p2 = get_c(best_move.from_square), get_c(best_move.to_square)
-    color = (0, 180, 0, 150)
     surf = pygame.Surface(screen.get_size(), pygame.SRCALPHA)
     pygame.draw.line(surf, color, p1, p2, 8)
     angle = math.atan2(p1[1] - p2[1], p2[0] - p1[0])
@@ -104,7 +127,32 @@ def draw_best_move_arrow(screen, board, best_move, sq_size, offset_x):
     screen.blit(surf, (0, 0))
 
 
-def draw_move_list(screen, board, start_x, width, height):
+def draw_report_banner(screen, mistake, status, start_x, width, height):
+    """מציג את הטעות הנוכחית ואת מצב הניתוח מעל רשימת המהלכים; מחזיר את ה-y שמתחתיהם"""
+    font = pygame.font.SysFont("Arial", int(height * 0.024), bold=True)
+    lines = []
+    if mistake:
+        color = LABEL_COLORS.get(mistake.label, LABEL_COLORS["?"])
+        parts = [mistake.move_text, f"→ best {mistake.best_san}", f"({mistake.eval_text})"]
+        if mistake.missed_mate: parts.append("missed mate")
+        line = ""
+        for part in parts:
+            joined = f"{line}  {part}" if line else part
+            if line and font.size(joined)[0] > width - 30:
+                lines.append((line, color))
+                line = part
+            else:
+                line = joined
+        lines.append((line, color))
+    if status: lines.append((status, (120, 180, 255)))
+    y = 15
+    for text, color in lines:
+        screen.blit(font.render(text, True, color), (start_x + 15, y))
+        y += font.get_linesize() + 2
+    return y + 8 if lines else y
+
+
+def draw_move_list(screen, board, start_x, width, height, mistake=None, status=""):
     pygame.draw.rect(screen, (45, 45, 45), (start_x, 0, width, height))
     font = pygame.font.SysFont("Segoe UI", int(height * 0.025))
     temp_b = chess.Board()
@@ -118,22 +166,19 @@ def draw_move_list(screen, board, start_x, width, height):
         else:
             lines.append(curr + f" {san}"); curr = ""
     if curr: lines.append(curr)
-    for idx, text in enumerate(lines[-22:]):
+    top = draw_report_banner(screen, mistake, status, start_x, width, height)
+    # רק מה שנכנס מעל הצ'קבוקסים
+    max_lines = max(1, (height - 130 - top) // (height // 25))
+    for idx, text in enumerate(lines[-max_lines:]):
         txt_s = font.render(text, True, (200, 200, 200))
-        screen.blit(txt_s, (start_x + 15, 15 + idx * (height // 25)))
+        screen.blit(txt_s, (start_x + 15, top + idx * (height // 25)))
 
 
 def main():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    if sys.platform == "win32":
-        engine_path = os.path.join(base_dir, "stockfish-windows-x86-64-avx2", "stockfish",
-                                   "stockfish-windows-x86-64-avx2.exe")
-    else:
-        engine_path = os.path.join(base_dir, "engine", "stockfish")
     try:
-        engine = chess.engine.SimpleEngine.popen_uci(engine_path)
+        engine = open_engine()
     except Exception as e:
-        return print(f"Engine Error: {engine_path}: {e!r}")
+        return print(f"Engine Error: {get_engine_path()}: {e!r}")
 
     pygame.init()
     is_fullscreen = False
@@ -147,7 +192,10 @@ def main():
     score_val, best_move = 0.0, None
     last_move_time, move_delay = 0, 180
     selected_square = None
+    flipped = False  # True = השחור למטה
     eval_lock = threading.Lock()
+    game_end = None  # סוף המשחק שהודבק; מהלכים שמנסים אחריו אינם חלק מהמשחק
+    report, report_job, status = None, None, ""
 
     def trigger_eval(b):
         def bg():
@@ -162,6 +210,74 @@ def main():
                 pass
 
         threading.Thread(target=bg, daemon=True).start()
+
+    def start_report():
+        nonlocal report, report_job, status
+        if report_job:
+            return
+        try:
+            player_color(game, DEFAULT_PLAYER)
+        except ValueError:
+            status = f"No {DEFAULT_PLAYER} in this game"
+            return
+        # הניתוח נבדק מול report_job, כך שתוצאה של משחק שהוחלף נזרקת
+        job = {"cancel": threading.Event()}
+        report, report_job, status = None, job, "Analyzing..."
+        g, end = game, game_end
+
+        def progress(done, total):
+            nonlocal status
+            if job["cancel"].is_set(): raise InterruptedError
+            if report_job is job: status = f"Analyzing... {done}/{total}"
+
+        def bg():
+            nonlocal report, report_job, status
+            result, message = None, ""
+            try:
+                own_engine = open_engine()
+                try:
+                    result = analyze_game(g, DEFAULT_PLAYER, own_engine, DEFAULT_TIME, end, progress)
+                finally:
+                    own_engine.close()
+                message = f"??: {result.blunders}  ?: {result.mistake_count}  ?!: {result.inaccuracies}"
+                if result.missed_mates: message += f"  M: {result.missed_mates}"
+            except InterruptedError:
+                pass
+            except Exception as e:
+                print(f"Analysis failed: {e!r}")
+                message = "Analysis failed"
+            if report_job is job:
+                report, status, report_job = result, message, None
+
+        job["thread"] = threading.Thread(target=bg, daemon=True)
+        job["thread"].start()
+
+    def jump_to_mistake(step):
+        nonlocal node, board, selected_square, status
+        found = report.key_mistakes if report else []
+        if not found:
+            if not report_job: status = "No mistakes found" if report else "Press R to analyze first"
+            return
+        ply = node.ply()
+        if step > 0:
+            target = next((m for m in found if m.node.ply() > ply), found[0])
+        else:
+            target = next((m for m in reversed(found) if m.node.ply() < ply), found[-1])
+        node = target.node
+        board = node.board()
+        selected_square = None
+        trigger_eval(board)
+
+    def save_report():
+        nonlocal status
+        if not report:
+            if not report_job: status = "Press R to analyze first"
+            return
+        try:
+            status = "Saved to games.csv" if append_row(DEFAULT_CSV, report_row(report)) else "Already in games.csv"
+        except Exception as e:
+            print(f"Save failed: {e!r}")
+            status = "Save failed"
 
     trigger_eval(board)
 
@@ -190,9 +306,30 @@ def main():
                 if event.key == pygame.K_v:
                     try:
                         g = chess.pgn.read_game(io.StringIO(pyperclip.paste().strip()))
-                        if g: node = g.end(); board = node.board(); trigger_eval(board)
+                        if g:
+                            game = g
+                            node = game_end = g.end()
+                            board = node.board()
+                            selected_square = None
+                            try:
+                                flipped = player_color(g, DEFAULT_PLAYER) == chess.BLACK
+                            except ValueError:
+                                flipped = False
+                            if report_job: report_job["cancel"].set()
+                            report, report_job, status = None, None, ""
+                            trigger_eval(board)
                     except:
                         pass
+                if event.key == pygame.K_b: flipped = not flipped
+                if event.key in (pygame.K_UP, pygame.K_DOWN):
+                    node = game if event.key == pygame.K_UP else (game_end or game.end())
+                    board = node.board()
+                    selected_square = None
+                    trigger_eval(board)
+                if event.key == pygame.K_r: start_report()
+                if event.key == pygame.K_n: jump_to_mistake(1)
+                if event.key == pygame.K_p: jump_to_mistake(-1)
+                if event.key == pygame.K_s: save_report()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 pos = pygame.mouse.get_pos()
@@ -203,10 +340,11 @@ def main():
                     if pygame.Rect(ui_start_x + 20, cb_y + i * 35, 20, 20).collidepoint(pos):
                         ui_settings[k] = not ui_settings[k]
 
+                if flip_button_rect(ui_start_x, win_h).collidepoint(pos): flipped = not flipped
+
                 # לוגיקה לוח
-                if offset_x <= pos[0] < offset_x + board_w:
-                    col, row = (pos[0] - offset_x) // sq_size, 7 - (pos[1] // sq_size)
-                    sq = chess.square(col, row)
+                sq = square_at(pos, sq_size, offset_x, flipped)
+                if sq is not None:
                     if selected_square is None:
                         if board.piece_at(sq): selected_square = sq
                     else:
@@ -214,7 +352,8 @@ def main():
                         promo = chess.Move(selected_square, sq, promotion=chess.QUEEN)
                         target = m if m in board.legal_moves else (promo if promo in board.legal_moves else None)
                         if target:
-                            node = node.add_main_variation(target)
+                            # וריאנט צדדי, כדי לא לשנות את המשחק שמנותח
+                            node = node.variation(target) if node.has_variation(target) else node.add_variation(target)
                             board = node.board();
                             selected_square = None;
                             trigger_eval(board)
@@ -231,48 +370,51 @@ def main():
             if keys[pygame.K_LEFT] and node.parent: node = node.parent; board = node.board(); trigger_eval(
                 board); last_move_time = pygame.time.get_ticks()
 
+        mistake = next((m for m in report.key_mistakes if m.node is node), None) if report else None
+
         # --- ציור ---
         screen.fill((30, 30, 30))
         draw_board(screen, sq_size, offset_x)
-        draw_coordinates(screen, sq_size, offset_x)
+        draw_coordinates(screen, sq_size, offset_x, flipped)
 
         if board.move_stack:
             for s in [board.peek().from_square, board.peek().to_square]:
-                r, c = 7 - chess.square_rank(s), chess.square_file(s)
                 sf = pygame.Surface((sq_size, sq_size));
                 sf.set_alpha(80);
                 sf.fill((255, 255, 0));
-                screen.blit(sf, (offset_x + c * sq_size, r * sq_size))
+                screen.blit(sf, square_pos(s, sq_size, offset_x, flipped))
 
-        if ui_settings["Heat Map"]: draw_influence_and_threats(screen, board, sq_size, offset_x)
-        if ui_settings["Best Move"]: draw_best_move_arrow(screen, board, best_move, sq_size, offset_x)
+        if ui_settings["Heat Map"]: draw_influence_and_threats(screen, board, sq_size, offset_x, flipped)
+        if ui_settings["Best Move"]:
+            if mistake:
+                draw_best_move_arrow(screen, mistake.best_move, sq_size, offset_x, flipped, REPORT_ARROW)
+            else:
+                draw_best_move_arrow(screen, best_move, sq_size, offset_x, flipped)
 
         if selected_square is not None:
-            r, c = 7 - chess.square_rank(selected_square), chess.square_file(selected_square)
             sf = pygame.Surface((sq_size, sq_size));
             sf.set_alpha(130);
             sf.fill((255, 255, 0));
-            screen.blit(sf, (offset_x + c * sq_size, r * sq_size))
+            screen.blit(sf, square_pos(selected_square, sq_size, offset_x, flipped))
 
         for square in chess.SQUARES:
             piece = board.piece_at(square)
             if piece:
                 name = f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"
-                r, c = 7 - chess.square_rank(square), chess.square_file(square)
-                screen.blit(IMAGES[name], (offset_x + c * sq_size, r * sq_size))
+                screen.blit(IMAGES[name], square_pos(square, sq_size, offset_x, flipped))
 
         # UI Elements
         ui_x = offset_x + board_w
         if ui_settings["Eval Bar"]:
             pygame.draw.rect(screen, (20, 20, 20), (ui_x, 0, bar_w, win_h))
             chance = 1 / (1 + math.exp(-0.4 * score_val))
-            pygame.draw.rect(screen, (240, 240, 240), (ui_x, win_h * (1 - chance), bar_w, win_h * chance))
+            pygame.draw.rect(screen, (240, 240, 240), (ui_x, 0 if flipped else win_h * (1 - chance), bar_w, win_h * chance))
             st = f"{score_val:+.1f}" if abs(score_val) < 10 else f"M{int(abs(score_val))}"
             txt = pygame.font.SysFont("Arial", int(win_h * 0.018), True).render(st, True, (120, 120, 120))
             screen.blit(txt, (ui_x + 2, win_h - 20))
             ui_x += bar_w
 
-        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h)
+        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status)
 
         # Checkboxes Draw
         cb_y = win_h - 120
@@ -283,8 +425,16 @@ def main():
             if ui_settings[k]: pygame.draw.rect(screen, (0, 200, 0), r.inflate(-10, -10))
             screen.blit(font_cb.render(k, True, (200, 200, 200)), (r.x + 30, r.y))
 
+        button = flip_button_rect(ui_x, win_h)
+        pygame.draw.rect(screen, (75, 75, 75), button, border_radius=5)
+        label = font_cb.render("Flip (B)", True, (220, 220, 220))
+        screen.blit(label, label.get_rect(center=button.center))
+
         pygame.display.flip()
 
+    if report_job:
+        report_job["cancel"].set()
+        report_job["thread"].join(timeout=3)
     engine.quit();
     pygame.quit()
 

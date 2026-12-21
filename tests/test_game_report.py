@@ -1,0 +1,167 @@
+"""Run with: python -m unittest discover -s tests -v"""
+import csv
+import io
+import os
+import sys
+import tempfile
+import unittest
+
+import chess
+import chess.pgn
+from chess.engine import Cp, Mate, MateGiven, PovScore
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import game_report as gr
+from engine_utils import get_engine_path, open_engine
+
+
+def load(text):
+    return chess.pgn.read_game(io.StringIO(text))
+
+
+def sample():
+    with open(os.path.join(HERE, "sample.pgn")) as f:
+        return chess.pgn.read_game(f)
+
+
+class FakeEngine:
+    """Returns scripted White-point-of-view scores and best moves, one per position."""
+    def __init__(self, script):
+        self.script, self.calls = iter(script), 0
+
+    def analyse(self, board, limit):
+        self.calls += 1
+        score, best = next(self.script)
+        return {"score": PovScore(score, chess.WHITE), "pv": [board.parse_san(best)] if best else []}
+
+
+class JudgeTest(unittest.TestCase):
+    def judge(self, before, after):
+        return gr.judge_move(chess.pgn.Game(), chess.Move.from_uci("a2a3"), chess.Move.from_uci("e2e4"),
+                             before, after)
+
+    def test_thresholds(self):
+        for loss, label in ((60, "?!"), (119, "?!"), (120, "?"), (249, "?"), (250, "??")):
+            self.assertEqual(self.judge(Cp(200), Cp(200 - loss)).label, label)
+        self.assertIsNone(self.judge(Cp(100), Cp(41)))
+
+    def test_blunder_needs_state_change(self):
+        self.assertEqual(self.judge(Cp(900), Cp(300)).label, "?")
+        self.assertEqual(self.judge(Cp(-300), Cp(-900)).label, "?")
+        self.assertEqual(self.judge(Cp(450), Cp(199)).label, "??")
+        self.assertEqual(self.judge(Cp(60), Cp(-200)).label, "??")
+
+    def test_missed_mate(self):
+        m = self.judge(Mate(3), Cp(900))
+        self.assertTrue(m.missed_mate and m.is_key)
+        self.assertFalse(m.counted)
+        m = self.judge(Mate(3), Cp(0))
+        self.assertTrue(m.missed_mate and m.counted)
+        self.assertEqual(m.label, "??")
+        self.assertIsNone(self.judge(Mate(3), Mate(5)))
+        self.assertIsNone(self.judge(Mate(1), MateGiven))
+
+    def test_best_move_is_never_a_mistake(self):
+        e4 = chess.Move.from_uci("e2e4")
+        self.assertIsNone(gr.judge_move(chess.pgn.Game(), e4, e4, Cp(300), Cp(0)))
+
+
+class AnalyzeTest(unittest.TestCase):
+    def test_black_point_of_view_and_one_call_per_position(self):
+        game = load('[White "x"]\n[Black "amihai26"]\n\n1. e4 e5 2. Nf3 a6 *')
+        engine = FakeEngine([(Cp(20), "d4"), (Cp(20), "c5"), (Cp(30), "d4"), (Cp(30), "Nc6"), (Cp(330), "Nxe5")])
+        report = gr.analyze_game(game, "Amihai26", engine)
+        self.assertEqual(engine.calls, 5)
+        self.assertEqual(report.key_move, "2...a6?? (best: Nc6, -0.3 → -3.3)")
+        self.assertEqual((report.max_eval, report.min_eval), (-20, -330))
+        self.assertIs(report.mistakes[0].node, game.next().next().next())
+
+    def test_checkmate_on_board(self):
+        game = load('[White "x"]\n[Black "Amihai26"]\n[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1')
+        engine = FakeEngine([(Cp(0), "e4"), (Cp(-50), "e5"), (Cp(-50), "e4"), (Mate(-1), "Qh4#")])
+        report = gr.analyze_game(game, "Amihai26", engine)
+        self.assertEqual((report.mistakes, report.max_eval, report.result), ([], 10000, gr.WIN))
+
+    def test_moves_after_end_are_ignored(self):
+        game = load('[White "Amihai26"]\n[Black "x"]\n\n1. e4 e5 *')
+        end = game.end()
+        end.add_variation(chess.Move.from_uci("a2a3"))
+        engine = FakeEngine([(Cp(0), "e4"), (Cp(0), "e5"), (Cp(0), "Nf3")])
+        self.assertEqual(len(gr.analyze_game(game, "Amihai26", engine, end=end).moves), 2)
+
+    def test_unknown_player(self):
+        with self.assertRaises(ValueError):
+            gr.analyze_game(sample(), "someone", None)
+
+
+class HeaderTest(unittest.TestCase):
+    def test_sample_columns(self):
+        info = gr.game_info(sample(), "Amihai26")
+        self.assertEqual((info["result"], info["color"], info["termination"]), ("ניצחון", "שחור", "ניצחון על הזמן"))
+        self.assertEqual((info["my_rating"], info["opponent_rating"]), ("1524", "1491"))
+        self.assertEqual(info["opening"], "1.d4 d5 2.c3 c5 3.e3 Nc6")
+        self.assertEqual((info["date"], info["time"]), ("", ""))
+
+    def test_terminations(self):
+        for text, result, expected in (
+                ("x won by checkmate", gr.LOSS, "מט"), ("x won by resignation", gr.WIN, "כניעה"),
+                ("x won on time", gr.LOSS, "הפסד על הזמן"), ("x won - game abandoned", gr.WIN, "נטישה"),
+                ("Game drawn by timeout vs insufficient material", gr.DRAW, "תיקו"),
+                ("Game drawn by repetition", gr.DRAW, "תיקו")):
+            self.assertEqual(gr.termination_text(text, result), expected)
+
+    def test_local_time(self):
+        def info(headers):
+            return gr.game_info(load(f'[White "Amihai26"]\n[Black "x"]\n{headers}\n\n1. e4 *'), "Amihai26")
+        winter = info('[Date "2026.12.19"]\n[EndDate "2026.12.19"]\n[EndTime "22:39:10 GMT+0000"]')
+        self.assertEqual((winter["date"], winter["time"]), ("2026-12-20", "00:39"))
+        self.assertEqual(info('[Date "2026.07.01"]\n[EndTime "12:00:00"]')["time"], "15:00")
+
+
+class CsvTest(unittest.TestCase):
+    def test_append_and_deduplicate(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "g.csv")
+            row = {"link": "https://www.chess.com/game/123", "opponent": "a", "result": gr.WIN}
+            self.assertTrue(gr.append_row(path, row))
+            self.assertFalse(gr.append_row(path, {**row, "link": "https://www.chess.com/game/live/123?move=4"}))
+            with open(path, "rb+") as f:    # as if an editor dropped the last newline
+                f.seek(-2, os.SEEK_END)
+                f.truncate()
+            nolink = {"date": "2026-12-21", "opponent": "b", "result": gr.LOSS}
+            self.assertTrue(gr.append_row(path, nolink))
+            self.assertFalse(gr.append_row(path, nolink))
+            with open(path, "rb") as f:
+                raw = f.read()
+            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertEqual(raw.count(b"\xef\xbb\xbf"), 1)
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                self.assertEqual([r["opponent"] for r in csv.DictReader(f)], ["a", "b"])
+
+    def test_foreign_file_is_not_touched(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "g.csv")
+            with open(path, "w") as f:
+                f.write("a,b\n1,2\n")
+            with self.assertRaises(gr.CsvFormatError):
+                gr.append_row(path, {"link": "x"})
+
+
+@unittest.skipUnless(os.path.exists(get_engine_path()), "Stockfish is not installed")
+class SampleGameTest(unittest.TestCase):
+    def test_sample(self):
+        engine = open_engine()
+        try:
+            report = gr.analyze_game(sample(), "Amihai26", engine)
+        finally:
+            engine.close()
+        print("\n", gr.report_row(report))
+        for m in report.mistakes:
+            print("  ", m.move_text, "best", m.best_san, m.eval_text, "counted", m.counted)
+        self.assertEqual(report.blunders, 1)
+        self.assertTrue(report.key_move.startswith("26...a5?? (best: Ng5,"), report.key_move)
+
+
+if __name__ == "__main__":
+    unittest.main()
