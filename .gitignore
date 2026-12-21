@@ -4,3 +4,7 @@ __pycache__/
 # Stockfish is installed separately (see README.md)
 /engine/
 /stockfish-windows-x86-64-avx2/
+# Personal game data
+/games.csv
+/chess_history.xlsx
+/games_files/
