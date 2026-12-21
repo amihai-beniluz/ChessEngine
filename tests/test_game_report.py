@@ -76,6 +76,26 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(report.key_move, "2...a6?? (best: Nc6, -0.3 → -3.3)")
         self.assertEqual((report.max_eval, report.min_eval), (-20, -330))
         self.assertIs(report.mistakes[0].node, game.next().next().next())
+        self.assertEqual(gr.report_row(report)["errors"],
+                         "FEN: rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2; played: 2...a6??; "
+                         "best: Nc6; reply: Nxe5; eval: -0.3 → -3.3")
+
+    def test_errors_column_entries(self):
+        # an inaccuracy (left out), a counted ?, and a missed mate that ends the game
+        game = load('[White "Amihai26"]\n[Black "x"]\n\n1. a3 e5 2. h3 d5 3. a4 *')
+        engine = FakeEngine([(Cp(80), "e4"), (Cp(0), "e5"), (Cp(0), "e4"), (Cp(-150), "d5"),
+                             (Mate(3), "e4"), (Cp(900), None)])
+        report = gr.analyze_game(game, "Amihai26", engine)
+        entries = gr.report_row(report)["errors"].split(" | ")
+        self.assertEqual((report.inaccuracies, report.mistake_count, report.missed_mates), (1, 1, 1))
+        self.assertEqual(len(entries), 2)
+        self.assertIn("played: 2.h3?; best: e4; reply: d5; eval: +0.0 → -1.5", entries[0])
+        self.assertIn("played: 3.a4? (missed mate); best: e4; reply: -; eval: +M3 → +9.0", entries[1])
+
+    def test_no_errors(self):
+        game = load('[White "Amihai26"]\n[Black "x"]\n\n1. e4 *')
+        report = gr.analyze_game(game, "Amihai26", FakeEngine([(Cp(0), "e4"), (Cp(0), "e5")]))
+        self.assertEqual(gr.report_row(report)["errors"], "")
 
     def test_checkmate_on_board(self):
         game = load('[White "x"]\n[Black "Amihai26"]\n[Result "0-1"]\n\n1. f3 e5 2. g4 Qh4# 0-1')
@@ -161,6 +181,9 @@ class SampleGameTest(unittest.TestCase):
             print("  ", m.move_text, "best", m.best_san, m.eval_text, "counted", m.counted)
         self.assertEqual(report.blunders, 1)
         self.assertTrue(report.key_move.startswith("26...a5?? (best: Ng5,"), report.key_move)
+        entries = gr.report_row(report)["errors"].split(" | ")
+        self.assertEqual(len(entries), len(report.key_mistakes))
+        self.assertIn("played: 26...a5??; best: Ng5; reply: ", entries[-1])
 
 
 if __name__ == "__main__":

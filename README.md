@@ -68,6 +68,8 @@ A file may contain many games. Games already in the CSV are skipped.
 - `??` loses at least 2.5, `?` 1.2 and `?!` 0.6. A `??` that did not change the state of the game
   (winning from +2, losing from -2, otherwise equal) counts as `?`.
 - A missed forced mate is counted in `missed_mates`, and as a blunder only if it changed the state.
+- `errors` lists every counted `??` and `?` and every missed mate, separated by ` | `:
+  `FEN: <position before my move>; played: 26...a5??; best: Ng5; reply: <opponent's best reply>; eval: +4.3 → +0.2`
 - `mistake_type` and `lesson` are left empty, to fill in by hand.
 
 ## Tests

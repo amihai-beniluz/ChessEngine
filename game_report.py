@@ -27,7 +27,7 @@ WINNING = 200
 
 COLUMNS = ["date", "result", "my_rating", "color", "opening", "blunders", "mistakes", "inaccuracies",
            "mistake_type", "key_move", "lesson", "opponent", "opponent_rating", "termination", "link",
-           "time", "missed_mates", "max_eval", "min_eval"]
+           "time", "missed_mates", "max_eval", "min_eval", "errors"]
 
 WIN, LOSS, DRAW = "ניצחון", "הפסד", "תיקו"
 
@@ -49,6 +49,7 @@ class Mistake:
     best_move: Optional[chess.Move] = None
     missed_mate: bool = False
     loss: int = 0
+    reply_san: str = ""             # the opponent's best reply, empty if the game ended
 
     @property
     def is_key(self):
@@ -63,6 +64,13 @@ class Mistake:
     @property
     def eval_text(self):
         return f"{format_eval(self.eval_before)} → {format_eval(self.eval_after)}"
+
+    @property
+    def error_text(self):
+        """One entry of the `errors` column. "|" is reserved for separating entries."""
+        missed = " (missed mate)" if self.missed_mate else ""
+        return (f"FEN: {self.node.board().fen()}; played: {self.move_text}{missed}; best: {self.best_san}; "
+                f"reply: {self.reply_san or '-'}; eval: {self.eval_text}")
 
 
 @dataclass
@@ -185,6 +193,7 @@ def analyze_game(game, player, engine, time_limit=DEFAULT_TIME, end=None, on_pro
         if i and path[i - 1].turn() == color:
             mistake = judge_move(path[i - 1], node.move, prev_best, prev_score, score)
             if mistake:
+                mistake.reply_san = board.san(best) if best else ""
                 report.mistakes.append(mistake)
         evals.append(centipawns(score))
         prev_score, prev_best = score, best
@@ -278,7 +287,8 @@ def report_row(report):
     row = game_info(report.game, report.player, report.moves)
     row.update(blunders=report.blunders, mistakes=report.mistake_count, inaccuracies=report.inaccuracies,
                mistake_type="", key_move=report.key_move, lesson="", missed_mates=report.missed_mates,
-               max_eval=f"{report.max_eval / 100:.2f}", min_eval=f"{report.min_eval / 100:.2f}")
+               max_eval=f"{report.max_eval / 100:.2f}", min_eval=f"{report.min_eval / 100:.2f}",
+               errors=" | ".join(m.error_text for m in report.key_mistakes))
     return row
 
 
