@@ -217,6 +217,7 @@ def main():
         return print(f"Engine Error: {get_engine_path()}: {e!r}")
 
     pygame.init()
+    pygame.display.set_icon(pygame.image.load("images/wn.png"))  # גם אייקון ה-Dock במק
     is_fullscreen = False
     screen = pygame.display.set_mode((WINDOW_HEIGHT + int(WINDOW_HEIGHT * 0.4), WINDOW_HEIGHT), pygame.RESIZABLE)
     images_size = None
