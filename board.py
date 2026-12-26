@@ -28,6 +28,8 @@ COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES, ORIGINALS = {}, {}
 LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
+# כשהמקלדת בעברית: האות שעל אותו מקש -> המקש באנגלית
+HEBREW_KEYS = {ord(hebrew): ord(english) for hebrew, english in zip("אכהנרמפדשיע", "tfvbrnpsahg")}
 
 
 def load_images(sq_size):
@@ -371,19 +373,20 @@ def main():
         for event in pygame.event.get():
             if event.type == pygame.QUIT: running = False
             if event.type == pygame.KEYDOWN:
-                if event.key == pygame.K_f:
+                key = HEBREW_KEYS.get(event.key, event.key)
+                if key == pygame.K_f:
                     is_fullscreen = not is_fullscreen
                     screen = pygame.display.set_mode((0, 0),
                                                      pygame.FULLSCREEN) if is_fullscreen else pygame.display.set_mode(
                         (WINDOW_HEIGHT + 250, WINDOW_HEIGHT), pygame.RESIZABLE)
                     pygame.display.flip()
-                if event.key == pygame.K_t or (event.key == pygame.K_ESCAPE and training.active):
+                if key == pygame.K_t or (key == pygame.K_ESCAPE and training.active):
                     training.close() if training.active else training.open()
                     continue
                 if training.active:
-                    panel.key(event.key)
+                    panel.key(key)
                     continue
-                if event.key == pygame.K_v:
+                if key == pygame.K_v:
                     try:
                         g = chess.pgn.read_game(io.StringIO(pyperclip.paste().strip()))
                         if not g or not g.variations:
@@ -407,16 +410,16 @@ def main():
                                 start_report()
                     except:
                         pass
-                if event.key == pygame.K_b: flipped = not flipped
-                if event.key in (pygame.K_UP, pygame.K_DOWN):
-                    node = game if event.key == pygame.K_UP else (game_end or game.end())
+                if key == pygame.K_b: flipped = not flipped
+                if key in (pygame.K_UP, pygame.K_DOWN):
+                    node = game if key == pygame.K_UP else (game_end or game.end())
                     board = node.board()
                     selected_square = None
                     trigger_eval(board)
-                if event.key == pygame.K_r: start_report()
-                if event.key == pygame.K_n: jump_to_mistake(1)
-                if event.key == pygame.K_p: jump_to_mistake(-1)
-                if event.key == pygame.K_s: save_report()
+                if key == pygame.K_r: start_report()
+                if key == pygame.K_n: jump_to_mistake(1)
+                if key == pygame.K_p: jump_to_mistake(-1)
+                if key == pygame.K_s: save_report()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 pos = pygame.mouse.get_pos()

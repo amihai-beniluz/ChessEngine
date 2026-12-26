@@ -53,6 +53,8 @@ cp stockfish /path/to/ChessEngine/engine/
 | `F` | Fullscreen |
 | `T` or the Train button | Opening training in the same window; `T` or `Esc` goes back to the game |
 
+The letter keys also work when the keyboard is in Hebrew (`א` is `T`, and so on).
+
 The board is shown from the side I played. Pasting another game, or closing the board, before the
 analysis ends cancels it, and that game is not saved.
 
