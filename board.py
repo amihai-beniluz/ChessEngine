@@ -356,7 +356,9 @@ def main():
     trigger_eval(board)
 
     running = True
+    clock, last_view = pygame.time.Clock(), None
     while running:
+        clock.tick(60)
         win_w, win_h = screen.get_size()
         sq_size = max(1, win_h // 8)
         if sq_size != images_size:  # כל שינוי גודל: F, הכפתור הירוק של המק או גרירת החלון
@@ -370,7 +372,8 @@ def main():
         offset_x = (win_w - (bar_w + sidebar_w) - board_w) // 2
         offset_x = max(0, offset_x)
 
-        for event in pygame.event.get():
+        events = pygame.event.get()
+        for event in events:
             if event.type == pygame.QUIT: running = False
             if event.type == pygame.KEYDOWN:
                 key = HEBREW_KEYS.get(event.key, event.key)
@@ -471,10 +474,16 @@ def main():
         if report_job: collect_report()
         mistake = next((m for m in report.key_mistakes if m.node is node), None) if report else None
 
+        if training.active: training.tick()
+        # מציירים רק אחרי אירוע או כשמשהו השתנה בלי אירוע, אחרת הלוח תופס ליבת מעבד שלמה גם בהמתנה
+        view = (win_w, win_h, bar_w, node, score_val, best_move, status,
+                training.message, len(training.history), training.bad_square)
+        if view == last_view and all(e.type == pygame.MOUSEMOTION for e in events): continue
+        last_view = view
+
         # --- ציור ---
         screen.fill((30, 30, 30))
         if training.active:
-            training.tick()
             draw_training(screen, training, sq_size, offset_x)
             panel.draw(screen, offset_x + board_w, pygame.Rect(offset_x, 0, board_w, board_w))
             pygame.display.flip()
