@@ -51,6 +51,7 @@ cp stockfish /path/to/ChessEngine/engine/
 | `N` / `P` | Next / previous mistake of mine (`??`, `?`, missed mates) |
 | `S` | Save again, if the automatic save failed |
 | `F` | Fullscreen |
+| `T` or the Train button | Open the opening trainer in the browser; closing the board stops it, if the board started it |
 
 The board is shown from the side I played. Pasting another game, or closing the board, before the
 analysis ends cancels it, and that game is not saved.

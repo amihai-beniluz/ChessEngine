@@ -1,3 +1,11 @@
+import atexit
+import http.client
+import os
+import signal
+import subprocess
+import sys
+import time
+import webbrowser
 import pygame
 import chess
 import chess.pgn
@@ -9,7 +17,7 @@ import functools
 import math
 import threading
 
-from engine_utils import get_engine_path, open_engine
+from engine_utils import BASE_DIR, get_engine_path, open_engine
 from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
                          clocks_at, format_clock, player_color, report_row)
 
@@ -27,6 +35,85 @@ COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES, ORIGINALS = {}, {}
 LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
+TRAINER_PORT, TRAINER_START_TIMEOUT = 8017, 15
+
+
+class Trainer:
+    """מפעיל את trainer.py ברקע, ועוצר אותו בסגירת הלוח רק אם הלוח הפעיל אותו"""
+    def __init__(self):
+        self.message = ""
+        self.process, self.thread = None, None
+        self.closed = False
+        self.lock = threading.Lock()  # שהלוח לא ייסגר בדיוק בין ההפעלה לשמירת התהליך
+
+    def open(self):
+        if self.thread and self.thread.is_alive(): return
+        self.message = "Opening trainer..."
+        self.thread = threading.Thread(target=self._open, daemon=True)
+        self.thread.start()
+
+    def _open(self):
+        try:
+            if self._answers():
+                webbrowser.open(f"http://127.0.0.1:{TRAINER_PORT}/")
+            else:
+                self._start()
+            self.message = ""
+        except Exception as e:
+            print(f"Trainer failed: {e!r}", flush=True)
+            self.message = "Trainer failed to start"
+
+    @staticmethod
+    def _answers():
+        connection = http.client.HTTPConnection("127.0.0.1", TRAINER_PORT, timeout=10)  # טעינת הספר לוקחת יותר משנייה
+        try:
+            connection.request("GET", "/api/book")
+            response = connection.getresponse()
+            response.read()
+            return response.status == 200
+        except (OSError, http.client.HTTPException):
+            return False
+        finally:
+            connection.close()
+
+    def _start(self):
+        """trainer.py פותח את הדפדפן בעצמו; כאן רק מחכים לראות שהוא עלה"""
+        self._stop_process()  # תהליך קודם שלנו שהפסיק לענות
+        with self.lock:
+            if self.closed: return
+            process = self.process = subprocess.Popen(
+                [sys.executable, os.path.join(BASE_DIR, "trainer.py"), "--port", str(TRAINER_PORT)],
+                cwd=BASE_DIR, stdin=subprocess.DEVNULL, start_new_session=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        deadline = time.monotonic() + TRAINER_START_TIMEOUT
+        while time.monotonic() < deadline:
+            if process.poll() is not None:
+                if self.closed: return
+                raise RuntimeError(f"exit code {process.returncode}")
+            if self._answers(): return
+            time.sleep(0.2)
+        self._stop_process()
+        raise TimeoutError("no answer")
+
+    def _stop_process(self):
+        process, self.process = self.process, None
+        if not process: return
+        try:
+            if hasattr(os, "killpg"):
+                os.killpg(process.pid, signal.SIGTERM)  # כל הקבוצה, כולל ה-Stockfish של המאמן
+            else:
+                process.terminate()
+        except OSError:
+            pass  # כבר נסגר
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            self._stop_process()
 
 
 def load_images(sq_size):
@@ -62,9 +149,9 @@ def square_at(pos, sq_size, offset_x, flipped):
     return chess.square(col, 7 - row)
 
 
-def flip_button_rect(ui_x, win_h):
+def button_rect(ui_x, win_h, row):
     w = int(win_h * 0.1)
-    return pygame.Rect(ui_x + int(win_h * SIDEBAR_WIDTH_RATIO) - w - 10, win_h - 122, w, 26)
+    return pygame.Rect(ui_x + int(win_h * SIDEBAR_WIDTH_RATIO) - w - 10, win_h - 122 + row * 35, w, 26)
 
 
 def draw_coordinates(screen, sq_size, offset_x, flipped):
@@ -233,6 +320,8 @@ def main():
     eval_lock = threading.Lock()
     game_end = None  # סוף המשחק שהודבק; מהלכים שמנסים אחריו אינם חלק מהמשחק
     report, report_job, status = None, None, ""
+    trainer = Trainer()
+    atexit.register(trainer.close)  # גם אם הלוח נסגר בגלל שגיאה
 
     def trigger_eval(b):
         def bg():
@@ -384,6 +473,7 @@ def main():
                 if event.key == pygame.K_n: jump_to_mistake(1)
                 if event.key == pygame.K_p: jump_to_mistake(-1)
                 if event.key == pygame.K_s: save_report()
+                if event.key == pygame.K_t: trainer.open()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 pos = pygame.mouse.get_pos()
@@ -394,7 +484,8 @@ def main():
                     if pygame.Rect(ui_start_x + 20, cb_y + i * 35, 20, 20).collidepoint(pos):
                         ui_settings[k] = not ui_settings[k]
 
-                if flip_button_rect(ui_start_x, win_h).collidepoint(pos): flipped = not flipped
+                if button_rect(ui_start_x, win_h, 0).collidepoint(pos): flipped = not flipped
+                if button_rect(ui_start_x, win_h, 1).collidepoint(pos): trainer.open()
 
                 # לוגיקה לוח
                 sq = square_at(pos, sq_size, offset_x, flipped)
@@ -474,7 +565,8 @@ def main():
         first = game.next()
         has_clocks = first is not None and first.clock() is not None
         clock_h = int(win_h * 0.065)
-        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status, clock_h if has_clocks else 0)
+        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake,
+                       "\n".join(filter(None, (status, trainer.message))), clock_h if has_clocks else 0)
         if has_clocks:
             clocks = clocks_at(node)
             for color, y in ((flipped, 10), (not flipped, win_h - 130 - clock_h)):
@@ -491,10 +583,11 @@ def main():
             if ui_settings[k]: pygame.draw.rect(screen, (0, 200, 0), r.inflate(-10, -10))
             screen.blit(font_cb.render(k, True, (200, 200, 200)), (r.x + 30, r.y))
 
-        button = flip_button_rect(ui_x, win_h)
-        pygame.draw.rect(screen, (75, 75, 75), button, border_radius=5)
-        label = font_cb.render("Flip (B)", True, (220, 220, 220))
-        screen.blit(label, label.get_rect(center=button.center))
+        for row, text in enumerate(("Flip (B)", "Train (T)")):
+            button = button_rect(ui_x, win_h, row)
+            pygame.draw.rect(screen, (75, 75, 75), button, border_radius=5)
+            label = font_cb.render(text, True, (220, 220, 220))
+            screen.blit(label, label.get_rect(center=button.center))
 
         pygame.display.flip()
 
