@@ -51,7 +51,7 @@ cp stockfish /path/to/ChessEngine/engine/
 | `N` / `P` | Next / previous mistake of mine (`??`, `?`, missed mates) |
 | `S` | Save again, if the automatic save failed |
 | `F` | Fullscreen |
-| `T` or the Train button | Open the opening trainer in the browser; closing the board stops it, if the board started it |
+| `T` or the Train button | Opening training in the same window; `T` or `Esc` goes back to the game |
 
 The board is shown from the side I played. Pasting another game, or closing the board, before the
 analysis ends cancels it, and that game is not saved.
@@ -89,16 +89,24 @@ A file may contain many games. Games already in the CSV are skipped.
 
 ## Opening trainer
 
+Press `T` on the board. It plays a random line from the book against me and corrects mistakes. A move that
+is not in the book is checked with Stockfish; one that is at most 0.2 worse is not a mistake.
+
+| Key | Action |
+| --- | --- |
+| `Space` / `A` | New line / the same line again |
+| `H` | Hint: marks the piece, and the move counts as not known |
+| `G` | Progress; a click on a chapter there practises only it |
+
+The same trainer is also a local web page. Use one of them at a time, since both write the same files:
+
 ```
 .venv/bin/python trainer.py [--book data/repertoire.pgn] [--port 8017]
 ```
 
-Opens a local page that plays a random line from the book against me and corrects mistakes. A move that
-is not in the book is checked with Stockfish; one that is at most 0.2 worse is not a mistake.
-
 - `data/repertoire.pgn` is the only source of lines. One game per chapter; `Orientation` is my color, the
   first move at each of my positions is the answer, and variations are the opponent's options. After an
-  edit, refresh the page. Keep `ChapterId`, since progress is stored under it.
+  edit, leave the training and open it again, or refresh the page. Keep `ChapterId`, since progress is stored under it.
 - `data/progress.json` is what I know in each position. `data/training_log.csv` has every answer.
 - `data/` is not in git, since it holds personal results.
 

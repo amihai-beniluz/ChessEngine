@@ -1,11 +1,3 @@
-import atexit
-import http.client
-import os
-import signal
-import subprocess
-import sys
-import time
-import webbrowser
 import pygame
 import chess
 import chess.pgn
@@ -17,9 +9,10 @@ import functools
 import math
 import threading
 
-from engine_utils import BASE_DIR, get_engine_path, open_engine
+from engine_utils import get_engine_path, open_engine
 from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
                          clocks_at, format_clock, player_color, report_row)
+from training import Panel, Training
 
 # תיקון רזולוציה למסכי DPI גבוה (Windows)
 try:
@@ -35,85 +28,6 @@ COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES, ORIGINALS = {}, {}
 LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
-TRAINER_PORT, TRAINER_START_TIMEOUT = 8017, 15
-
-
-class Trainer:
-    """מפעיל את trainer.py ברקע, ועוצר אותו בסגירת הלוח רק אם הלוח הפעיל אותו"""
-    def __init__(self):
-        self.message = ""
-        self.process, self.thread = None, None
-        self.closed = False
-        self.lock = threading.Lock()  # שהלוח לא ייסגר בדיוק בין ההפעלה לשמירת התהליך
-
-    def open(self):
-        if self.thread and self.thread.is_alive(): return
-        self.message = "Opening trainer..."
-        self.thread = threading.Thread(target=self._open, daemon=True)
-        self.thread.start()
-
-    def _open(self):
-        try:
-            if self._answers():
-                webbrowser.open(f"http://127.0.0.1:{TRAINER_PORT}/")
-            else:
-                self._start()
-            self.message = ""
-        except Exception as e:
-            print(f"Trainer failed: {e!r}", flush=True)
-            self.message = "Trainer failed to start"
-
-    @staticmethod
-    def _answers():
-        connection = http.client.HTTPConnection("127.0.0.1", TRAINER_PORT, timeout=10)  # טעינת הספר לוקחת יותר משנייה
-        try:
-            connection.request("GET", "/api/book")
-            response = connection.getresponse()
-            response.read()
-            return response.status == 200
-        except (OSError, http.client.HTTPException):
-            return False
-        finally:
-            connection.close()
-
-    def _start(self):
-        """trainer.py פותח את הדפדפן בעצמו; כאן רק מחכים לראות שהוא עלה"""
-        self._stop_process()  # תהליך קודם שלנו שהפסיק לענות
-        with self.lock:
-            if self.closed: return
-            process = self.process = subprocess.Popen(
-                [sys.executable, os.path.join(BASE_DIR, "trainer.py"), "--port", str(TRAINER_PORT)],
-                cwd=BASE_DIR, stdin=subprocess.DEVNULL, start_new_session=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        deadline = time.monotonic() + TRAINER_START_TIMEOUT
-        while time.monotonic() < deadline:
-            if process.poll() is not None:
-                if self.closed: return
-                raise RuntimeError(f"exit code {process.returncode}")
-            if self._answers(): return
-            time.sleep(0.2)
-        self._stop_process()
-        raise TimeoutError("no answer")
-
-    def _stop_process(self):
-        process, self.process = self.process, None
-        if not process: return
-        try:
-            if hasattr(os, "killpg"):
-                os.killpg(process.pid, signal.SIGTERM)  # כל הקבוצה, כולל ה-Stockfish של המאמן
-            else:
-                process.terminate()
-        except OSError:
-            pass  # כבר נסגר
-        try:
-            process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            process.kill()
-
-    def close(self):
-        with self.lock:
-            self.closed = True
-            self._stop_process()
 
 
 def load_images(sq_size):
@@ -297,6 +211,30 @@ def draw_move_list(screen, board, start_x, width, height, mistake=None, status="
         screen.blit(txt_s, (start_x + 15, top + idx * (height // 25)))
 
 
+def draw_pieces(screen, board, sq_size, offset_x, flipped):
+    for square, piece in board.piece_map().items():
+        name = f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"
+        screen.blit(IMAGES[name], square_pos(square, sq_size, offset_x, flipped))
+
+
+def draw_training(screen, training, sq_size, offset_x):
+    """הלוח במצב אימון: בלי הערכה ובלי החץ של המנוע, שמגלים את התשובה"""
+    board, flipped = training.board, training.flipped
+    draw_board(screen, sq_size, offset_x)
+    draw_coordinates(screen, sq_size, offset_x, flipped)
+    marks = [(sq, (255, 255, 0), 80) for sq in ((board.peek().from_square, board.peek().to_square)
+                                                if board.move_stack else ())]
+    if training.selected is not None: marks.append((training.selected, (255, 255, 0), 130))
+    if training.bad_square is not None: marks.append((training.bad_square, (235, 70, 70), 170))
+    for square, color, alpha in marks:
+        sf = pygame.Surface((sq_size, sq_size))
+        sf.set_alpha(alpha)
+        sf.fill(color)
+        screen.blit(sf, square_pos(square, sq_size, offset_x, flipped))
+    draw_pieces(screen, board, sq_size, offset_x, flipped)
+    draw_best_move_arrow(screen, training.arrow, sq_size, offset_x, flipped)
+
+
 def main():
     try:
         engine = open_engine()
@@ -320,8 +258,8 @@ def main():
     eval_lock = threading.Lock()
     game_end = None  # סוף המשחק שהודבק; מהלכים שמנסים אחריו אינם חלק מהמשחק
     report, report_job, status = None, None, ""
-    trainer = Trainer()
-    atexit.register(trainer.close)  # גם אם הלוח נסגר בגלל שגיאה
+    training = Training()  # אימון פתיחות באותו חלון; המשחק שעל הלוח נשאר כמו שהוא
+    panel = Panel(training)
 
     def trigger_eval(b):
         def bg():
@@ -439,6 +377,12 @@ def main():
                                                      pygame.FULLSCREEN) if is_fullscreen else pygame.display.set_mode(
                         (WINDOW_HEIGHT + 250, WINDOW_HEIGHT), pygame.RESIZABLE)
                     pygame.display.flip()
+                if event.key == pygame.K_t or (event.key == pygame.K_ESCAPE and training.active):
+                    training.close() if training.active else training.open()
+                    continue
+                if training.active:
+                    panel.key(event.key)
+                    continue
                 if event.key == pygame.K_v:
                     try:
                         g = chess.pgn.read_game(io.StringIO(pyperclip.paste().strip()))
@@ -473,10 +417,14 @@ def main():
                 if event.key == pygame.K_n: jump_to_mistake(1)
                 if event.key == pygame.K_p: jump_to_mistake(-1)
                 if event.key == pygame.K_s: save_report()
-                if event.key == pygame.K_t: trainer.open()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 pos = pygame.mouse.get_pos()
+                if training.active:
+                    if event.button == 1 and not panel.click(pos):
+                        sq = square_at(pos, sq_size, offset_x, training.flipped)
+                        if sq is not None: training.click(sq)
+                    continue
                 # לוגיקה צ'קבוקסים
                 ui_start_x = offset_x + board_w + bar_w
                 cb_y = win_h - 120
@@ -485,7 +433,9 @@ def main():
                         ui_settings[k] = not ui_settings[k]
 
                 if button_rect(ui_start_x, win_h, 0).collidepoint(pos): flipped = not flipped
-                if button_rect(ui_start_x, win_h, 1).collidepoint(pos): trainer.open()
+                if button_rect(ui_start_x, win_h, 1).collidepoint(pos):
+                    training.open()
+                    continue
 
                 # לוגיקה לוח
                 sq = square_at(pos, sq_size, offset_x, flipped)
@@ -509,7 +459,7 @@ def main():
 
         # דפדוף
         keys = pygame.key.get_pressed()
-        if pygame.time.get_ticks() - last_move_time > move_delay:
+        if not training.active and pygame.time.get_ticks() - last_move_time > move_delay:
             if keys[pygame.K_RIGHT] and node.next(): node = node.next(); board = node.board(); trigger_eval(
                 board); last_move_time = pygame.time.get_ticks()
             if keys[pygame.K_LEFT] and node.parent: node = node.parent; board = node.board(); trigger_eval(
@@ -520,6 +470,12 @@ def main():
 
         # --- ציור ---
         screen.fill((30, 30, 30))
+        if training.active:
+            training.tick()
+            draw_training(screen, training, sq_size, offset_x)
+            panel.draw(screen, offset_x + board_w, pygame.Rect(offset_x, 0, board_w, board_w))
+            pygame.display.flip()
+            continue
         draw_board(screen, sq_size, offset_x)
         draw_coordinates(screen, sq_size, offset_x, flipped)
 
@@ -537,11 +493,7 @@ def main():
             sf.fill((255, 255, 0));
             screen.blit(sf, square_pos(selected_square, sq_size, offset_x, flipped))
 
-        for square in chess.SQUARES:
-            piece = board.piece_at(square)
-            if piece:
-                name = f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"
-                screen.blit(IMAGES[name], square_pos(square, sq_size, offset_x, flipped))
+        draw_pieces(screen, board, sq_size, offset_x, flipped)
 
         # מעל הכלים, כדי שהחץ לא ייחתך
         if ui_settings["Best Move"]:
@@ -565,8 +517,7 @@ def main():
         first = game.next()
         has_clocks = first is not None and first.clock() is not None
         clock_h = int(win_h * 0.065)
-        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake,
-                       "\n".join(filter(None, (status, trainer.message))), clock_h if has_clocks else 0)
+        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status, clock_h if has_clocks else 0)
         if has_clocks:
             clocks = clocks_at(node)
             for color, y in ((flipped, 10), (not flipped, win_h - 130 - clock_h)):
@@ -594,6 +545,7 @@ def main():
     if report_job:
         report_job["cancel"].set()
         report_job["thread"].join(timeout=3)
+    training.judge.close()
     engine.quit();
     pygame.quit()
 
