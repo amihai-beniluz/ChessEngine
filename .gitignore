@@ -8,3 +8,5 @@ __pycache__/
 /games.csv
 /chess_history.xlsx
 /games_files/
+/games.csv.bak
+/data/

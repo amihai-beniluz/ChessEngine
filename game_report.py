@@ -1,9 +1,11 @@
 """Analyze my Chess.com games with the local Stockfish and log them to a CSV."""
 import argparse
 import csv
+import functools
 import io
 import os
 import re
+import shutil
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -14,6 +16,7 @@ import chess
 import chess.engine
 import chess.pgn
 
+from book import DEFAULT_BOOK, book_exit, load_book, position_index
 from engine_utils import BASE_DIR, open_engine
 
 DEFAULT_PLAYER = "Amihai26"
@@ -29,6 +32,8 @@ KEY_MOVE_CAP = 1000     # evals are limited to ±10 when choosing the key move
 COLUMNS = ["date", "result", "my_rating", "color", "opening", "blunders", "mistakes", "inaccuracies",
            "mistake_type", "key_move", "lesson", "opponent", "opponent_rating", "termination", "link",
            "time", "missed_mates", "max_eval", "min_eval", "errors"]
+OLD_COLUMNS = list(COLUMNS)     # before the opening book was added
+COLUMNS += ["book_exit_move", "book_exit_by", "book_expected_move"]
 
 WIN, LOSS, DRAW = "ניצחון", "הפסד", "תיקו"
 
@@ -342,12 +347,25 @@ def game_info(game, player, moves=None):
     }
 
 
+@functools.lru_cache(maxsize=1)
+def book_index():
+    """The opening book, or an empty one if there is no usable data/repertoire.pgn."""
+    if not os.path.exists(DEFAULT_BOOK):
+        return {}
+    try:
+        return position_index(load_book())
+    except (OSError, ValueError) as e:
+        print(f"Opening book not used: {e}", file=sys.stderr)
+        return {}
+
+
 def report_row(report):
     row = game_info(report.game, report.player, report.moves)
     row.update(blunders=report.blunders, mistakes=report.mistake_count, inaccuracies=report.inaccuracies,
                mistake_type="", key_move=report.key_move, lesson="", missed_mates=report.missed_mates,
                max_eval=f"{report.max_eval / 100:.2f}", min_eval=f"{report.min_eval / 100:.2f}",
                errors=" | ".join(m.error_text for m in report.key_mistakes))
+    row.update(zip(COLUMNS[-3:], book_exit(book_index(), report.moves, report.color)))
     return row
 
 
@@ -363,9 +381,25 @@ def row_key(row):
     return ("game", row.get("date"), (row.get("opponent") or "").lower(), row.get("result"))
 
 
+def upgrade_csv(path):
+    """Add the opening book columns to a CSV from before they existed. Keeps a copy in *.bak."""
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        reader = csv.DictReader(f)
+        if reader.fieldnames != OLD_COLUMNS:
+            return
+        rows = list(reader)
+    shutil.copy2(path, path + ".bak")
+    with open(path + ".tmp", "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.DictWriter(f, COLUMNS, restval="")
+        writer.writeheader()
+        writer.writerows(rows)
+    os.replace(path + ".tmp", path)
+
+
 def read_keys(path):
     if not os.path.exists(path) or os.path.getsize(path) == 0:
         return set()
+    upgrade_csv(path)
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
         if reader.fieldnames != COLUMNS:

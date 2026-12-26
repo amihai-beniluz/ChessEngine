@@ -81,6 +81,26 @@ A file may contain many games. Games already in the CSV are skipped.
   comparing, so a mistake in a lost position does not hide the one that mattered.
 - `mistake_type` and `lesson` are left empty, to fill in by hand.
 
+- `book_exit_move`, `book_exit_by` and `book_expected_move` say where the game left the opening book:
+  the move, who played it (`אני` / `יריב`, or `סוף הקו` if the whole line was played), and the book's
+  moves there. Positions are compared, not move orders. A CSV from before these columns is upgraded once,
+  with a copy in `games.csv.bak`; the old games stay empty there.
+
+## Opening trainer
+
+```
+.venv/bin/python trainer.py [--book data/repertoire.pgn] [--port 8017]
+```
+
+Opens a local page that plays a random line from the book against me and corrects mistakes. A move that
+is not in the book is checked with Stockfish; one that is at most 0.2 worse is not a mistake.
+
+- `data/repertoire.pgn` is the only source of lines. One game per chapter; `Orientation` is my color, the
+  first move at each of my positions is the answer, and variations are the opponent's options. After an
+  edit, refresh the page. Keep `ChapterId`, since progress is stored under it.
+- `data/progress.json` is what I know in each position. `data/training_log.csv` has every answer.
+- `data/` is not in git, since it holds personal results.
+
 ## Tests
 
 ```
