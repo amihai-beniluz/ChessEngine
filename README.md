@@ -100,7 +100,11 @@ is not in the book is checked with Stockfish; one that is at most 0.2 worse is n
 | `H` | Hint: marks the piece, and the move counts as not known |
 | `G` | Progress; a click on a chapter there practises only it |
 
-The same trainer is also a local web page. Use one of them at a time, since both write the same files:
+In the smart mode, about half of the lines go to a book position where I went wrong in a game from the last
+14 days (a `?` or `??`, or the move with which I left the book), until I answer it correctly in training.
+The games come from `games.csv`.
+
+The same trainer is also a local web page, without the mistakes from my games. Use one of them at a time, since both write the same files:
 
 ```
 .venv/bin/python trainer.py [--book data/repertoire.pgn] [--port 8017]

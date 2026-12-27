@@ -3,6 +3,7 @@
 The same rules and the same files as trainer.py: the book is data/repertoire.pgn, and progress is in
 data/progress.json. `Training` has no drawing code, and `Panel` draws it with pygame.
 """
+import csv
 import functools
 import json
 import os
@@ -10,12 +11,13 @@ import random
 import re
 import threading
 import time
-from datetime import date
+from datetime import date, datetime, timedelta
 
 import chess
 import pygame
 
-from book import DEFAULT_BOOK, load_book
+from book import DEFAULT_BOOK, ME, load_book, position_id
+from game_report import DEFAULT_CSV
 from trainer import DATA_DIR, Judge, Store
 
 DAY_MS = 86_400_000
@@ -24,6 +26,8 @@ GOOD_ENOUGH = 20                # centipawns: a move this close to the book's mo
 MODES = {"smart": "חכם: יותר ממה שקשה לך", "rand": "אקראי: לפי היריבים", "err": "רק עמדות שטעית בהן"}
 GROUPS = {"all": "הכול", "w": "כל הפתיחות בלבן", "b": "כל ההגנות בשחור"}
 HINT = "רמז"
+RECENT_DAYS = 14                # how far back mistakes from my games are used
+GAME_SHARE = 0.5                # how many of the lines in the smart mode go to such a mistake
 
 
 def now_ms():
@@ -57,9 +61,48 @@ def numbered(moves):
     return " ".join(f"{i // 2 + 1}.{m}" if i % 2 == 0 else m for i, m in enumerate(moves))
 
 
+def game_mistakes(path, positions, book_moves):
+    """{(white, position id): [(time, date, my move), ...]}: where I went wrong inside the book in recent games.
+
+    A mistake is a `?` or `??` in a book position, or the move with which I left the book. `positions` is
+    {(white, position id): [the moves before it, ...]}. The log does not keep the position where I left the
+    book, so it is found by the first moves, the move number and the book's answer, if only one position fits.
+    """
+    found = {}
+    first_day = (date.today() - timedelta(days=RECENT_DAYS)).isoformat()
+    with open(path, newline="", encoding="utf-8-sig") as f:
+        rows = [row for row in csv.DictReader(f) if (row.get("date") or "") >= first_day]
+    for row in rows:
+        try:    # without a time, the game counts as the last thing that happened on that day
+            when = datetime.strptime(f"{row['date']} {row.get('time') or '23:59'}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        white, mine = row.get("color") == "לבן", {}
+        for fen, move in re.findall(r"FEN: ([^;]+); played: \d+\.+([^;\s]+)", row.get("errors") or ""):
+            try:
+                mine[position_id(chess.Board(fen))] = move.rstrip("?!")
+            except ValueError:
+                pass    # edited by hand
+        left = re.match(r"(\d+)(\.+)(\S+)$", row.get("book_exit_move") or "")
+        opening = [plain(m) for m in re.sub(r"\d+\.", "", row.get("opening") or "").split()]
+        if left and row.get("book_exit_by") == ME and (row.get("opening") or "").startswith("1."):
+            ply = 2 * int(left[1]) - (2 if left[2] == "." else 1)
+            expected = {plain(m) for m in (row.get("book_expected_move") or "").split(" / ")}
+            fits = {h for (side, h), paths in positions.items()
+                    if side == white and book_moves[side, h] == expected
+                    and any(len(p) == ply and [plain(m) for m in p[:len(opening)]] == opening[:ply] for p in paths)}
+            if len(fits) == 1:
+                mine.setdefault(fits.pop(), left[3])
+        for h, move in mine.items():
+            if (white, h) in positions and plain(move) not in book_moves[white, h]:
+                found.setdefault((white, h), []).append((int(when.timestamp() * 1000), row["date"], move))
+    return {key: sorted(games) for key, games in found.items()}
+
+
 class Training:
-    def __init__(self, folder=DATA_DIR, book_path=DEFAULT_BOOK, judge=None):
-        self.folder, self.book_path = folder, book_path
+    def __init__(self, folder=DATA_DIR, book_path=DEFAULT_BOOK, judge=None, games_path=DEFAULT_CSV):
+        self.folder, self.book_path, self.games_path = folder, book_path, games_path
+        self.game_mistakes, self.games_time = {}, None
         self.judge = judge or Judge()
         self.active = False
         self.chapters, self.book_time = [], None
@@ -80,6 +123,7 @@ class Training:
 
     def _clear(self):
         self.chapter, self.line, self.index = None, [], 0
+        self.target = None      # the position from my games that this line was chosen for
         self.board = chess.Board()
         self.history = []       # (san, mine, wrong)
         self.log = []
@@ -110,6 +154,7 @@ class Training:
             self.asked_at = now_ms()    # time spent on the analysis board is not thinking time
             if not self.error:
                 self.store = Store(self.folder)     # trainer.py may have saved something since
+            self._load_games()      # a game may have been analyzed since
             return
         self._clear()
         self.message = ("", "טוען את הקווים...", "")
@@ -137,16 +182,31 @@ class Training:
             self.message = ("bad", "הקווים לא נטענו", job.get("error", "הקובץ ריק"))
             return
         self.chapters, self.store, self.book_time = job["chapters"], job["store"], job["time"]
-        self.book_moves, self.positions = {}, {}
+        self.book_moves, self.positions, self.paths = {}, {}, {}
         for c in self.chapters:
             found = self.positions[c["id"]] = {}
             for option in options(c):
                 for item, path in walk(option["r"], (option["m"],) if "m" in option else ()):
                     self.book_moves.setdefault((c["w"], item["h"]), set()).add(plain(item["m"]))
                     found.setdefault(item["h"], (path, item["m"]))
+                    self.paths.setdefault((c["w"], item["h"]), []).append(path)
+        self._load_games()
         if self.settings["ch"] not in GROUPS and self.settings["ch"] not in self.positions:
             self.settings["ch"] = "all"
         self.new_line()
+
+    def _load_games(self):
+        try:
+            changed = os.path.getmtime(self.games_path), date.today(), self.book_time
+            if changed == self.games_time:
+                return
+            self.games_time = changed
+            self.game_mistakes = game_mistakes(self.games_path, self.paths, self.book_moves)
+        except FileNotFoundError:
+            self.game_mistakes = {}
+        except (OSError, ValueError, csv.Error) as e:
+            print(f"Games not used in training: {e!r}", flush=True)
+            self.game_mistakes = {}
 
     def change(self, **settings):
         self.settings.update(settings)
@@ -187,6 +247,12 @@ class Training:
         total = sum(self.value(chapter, o["r"]) for o in options(chapter))
         return total if self.settings["mode"] == "err" else chapter["g"] ** 0.7 * total
 
+    def open_games(self, white, h):
+        """My mistakes in this position in recent games, since the last time I answered it correctly here."""
+        cards = [self.store.state["cards"].get(c["id"], {}).get(h) for c in self.chapters if c["w"] == white]
+        known = max((card["t"] for card in cards if card and card["s"]), default=0)
+        return [game for game in self.game_mistakes.get((white, h), []) if game[0] > known]
+
     def pool(self):
         choice = self.settings["ch"]
         if choice in GROUPS:
@@ -198,8 +264,8 @@ class Training:
         weights = [weight(c) for c in choices]
         return random.choices(choices, weights)[0] if sum(weights) > 0 else random.choice(choices)
 
-    def plan(self, chapter):
-        """A random line: [{"m": the opponent's move, "r": my answer}, ...]"""
+    def plan(self, chapter, target=None):
+        """A random line, through the position `target` if given: [{"m": the opponent's move, "r": my answer}, ...]"""
         mode = self.settings["mode"]
 
         def weight(option):
@@ -210,8 +276,12 @@ class Training:
 
         line, choices = [], options(chapter)
         while choices:
+            if target:
+                choices = [o for o in choices if any(i["h"] == target for i, _ in walk(o["r"]))]
             option = choices[0] if "m" not in choices[0] else self.pick(choices, weight)
             line.append(option)
+            if option["r"]["h"] == target:
+                target = None
             choices = option["r"].get("k")
         if mode == "err":       # stop at the last open mistake
             while len(line) > 1 and not self.is_error(chapter, line[-1]["r"]):
@@ -229,16 +299,22 @@ class Training:
                 self.done = True
                 self.message = ("ok", "אין טעויות פתוחות", "תרגל קצת במצב חכם, והעמדות שתטעה בהן יופיעו כאן.")
                 return
+        if self.settings["mode"] == "smart" and random.random() < GAME_SHARE:
+            targets = [(c, h, len(games)) for c in pool for h in self.positions[c["id"]]
+                       for games in [self.open_games(c["w"], h)] if games]
+            if targets:
+                chapter, h, _ = self.pick(targets, lambda t: t[2])
+                return self.start(chapter, self.plan(chapter, h), h)
         chapter = self.pick(pool, self.weight)
         self.start(chapter, self.plan(chapter))
 
     def again(self):
         if self.line:
-            self.start(self.chapter, self.line)
+            self.start(self.chapter, self.line, self.target)
 
-    def start(self, chapter, line):
+    def start(self, chapter, line, target=None):
         self._clear()
-        self.chapter, self.line = chapter, line
+        self.chapter, self.line, self.target = chapter, line, target
         self._step()
 
     # --- playing ---
@@ -261,7 +337,7 @@ class Training:
         option = self.line[self.index]
         item = option["r"]
         self.tries, self.hinted = 0, False
-        if self.settings["skip"] and item.get("f"):
+        if self.settings["skip"] and item.get("f") and item["h"] != self.target:
             self._push(item["m"], mine=True)
             self.index += 1
             return self._step()
@@ -358,10 +434,18 @@ class Training:
         details = []
         if scores:
             details.append(f"{san} שווה {eval_text(scores['played'])}, והמהלך הנכון {eval_text(scores['best'])}.")
-        if item.get("u"):
+        games = self.game_mistakes.get((self.chapter["w"], item["h"]))
+        if games:
+            details.append(self.game_text(games))
+        elif item.get("u"):
             details.append(f"במשחקים שלך: {item['u']}.")
         details.append("שחק אותו כדי להמשיך.")
         self.message = ("bad", f"לא {san}. המהלך הוא {item['m']}", " ".join(details))
+
+    @staticmethod
+    def game_text(games):
+        _, day, move = games[-1]
+        return f"במשחק מ-{int(day[8:])}.{int(day[5:7])} שיחקת כאן {move}."
 
     def _correct(self, item):
         if not self.tries:
@@ -410,6 +494,12 @@ class Training:
             details.append(f"הערכה בסוף: {eval_text(last['e'])} לך.")
         if last.get("t"):
             details.append(f"{last['t']}.")
+        games = self.target and self.game_mistakes.get((self.chapter["w"], self.target))
+        if games:
+            before = next(numbered(self.positions[self.chapter["id"]][o["r"]["h"]][0]) for o in self.line
+                          if o["r"]["h"] == self.target)
+            details.append(f"הקו נבחר בגלל טעות במשחק. אחרי {before}:" if before else "הקו נבחר בגלל טעות במשחק.")
+            details.append(self.game_text(games))
         self.message = ("ok" if correct == count else "",
                         "קו מושלם" if correct == count else f"{correct} מתוך {count} נכון", " ".join(details))
 
