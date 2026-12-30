@@ -240,13 +240,15 @@ def draw_move_list(screen, board, start_x, width, height, mistake=None, status="
         screen.blit(txt_s, (start_x + 15, top + idx * (height // 25)))
 
 
-def draw_pieces(screen, board, sq_size, offset_x, flipped):
+def draw_pieces(screen, board, sq_size, offset_x, flipped, lifted=None):
+    """lifted: משבצת שהכלי שלה נגרר עכשיו, ולכן מצויר ליד העכבר ולא במקומו"""
     for square, piece in board.piece_map().items():
+        if square == lifted: continue
         name = f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"
         screen.blit(IMAGES[name], square_pos(square, sq_size, offset_x, flipped))
 
 
-def draw_training(screen, training, sq_size, offset_x):
+def draw_training(screen, training, sq_size, offset_x, lifted=None):
     """הלוח במצב אימון: בלי הערכה ובלי החץ של המנוע, שמגלים את התשובה"""
     board, flipped = training.board, training.flipped
     draw_board(screen, sq_size, offset_x)
@@ -260,8 +262,16 @@ def draw_training(screen, training, sq_size, offset_x):
         sf.set_alpha(alpha)
         sf.fill(color)
         screen.blit(sf, square_pos(square, sq_size, offset_x, flipped))
-    draw_pieces(screen, board, sq_size, offset_x, flipped)
+    draw_pieces(screen, board, sq_size, offset_x, flipped, lifted)
     draw_best_move_arrow(screen, training.arrow, sq_size, offset_x, flipped)
+
+
+def draw_lifted(screen, board, square, sq_size):
+    """הכלי הנגרר, כשמרכזו מתחת לעכבר"""
+    if square is None: return
+    piece = board.piece_at(square)
+    image = IMAGES[f"{'w' if piece.color == chess.WHITE else 'b'}{piece.symbol().lower()}"]
+    screen.blit(image, image.get_rect(center=pygame.mouse.get_pos()))
 
 
 def main():
@@ -382,6 +392,54 @@ def main():
         if report.missed_mates: status += f"  M: {report.missed_mates}"
         status += f"\n{saved}"
 
+    def play(start, target_sq):
+        """משחק מהלך על לוח הניתוח; מחזיר False אם הוא לא חוקי"""
+        nonlocal node, board, selected_square
+        m = chess.Move(start, target_sq)
+        promo = chess.Move(start, target_sq, promotion=chess.QUEEN)
+        target = m if m in board.legal_moves else (promo if promo in board.legal_moves else None)
+        if not target: return False
+        # וריאנט צדדי, כדי לא לשנות את המשחק שמנותח
+        node = node.variation(target) if node.has_variation(target) else node.add_variation(target)
+        board = node.board()
+        selected_square = None
+        trigger_eval(board)
+        return True
+
+    # גרירה: הלחיצה בוחרת את הכלי, והשחרור על משבצת אחרת משחק. שחרור באותה משבצת משאיר אותו נבחר
+    drag = None
+
+    def start_drag(sq, pos, was_selected=False):
+        nonlocal drag
+        b = training.board if training.active else board
+        drag = {"square": sq, "pos": pos, "fen": b.fen(), "training": training.active,
+                "was_selected": was_selected, "lifted": False}
+
+    def drag_valid():
+        """False אם העמדה או המסך התחלפו באמצע הגרירה"""
+        if not drag or drag["training"] != training.active: return False
+        if training.active: return not panel.show_progress and training.board.fen() == drag["fen"]
+        return board.fen() == drag["fen"]
+
+    def drop(sq):
+        """sq: המשבצת שעליה שוחרר הכלי, או None מחוץ ללוח"""
+        nonlocal drag, selected_square
+        valid, dropped, drag = drag_valid(), drag, None
+        if not valid: return
+        start = dropped["square"]
+        if training.active:
+            if sq == start:
+                if dropped["was_selected"] and not dropped["lifted"]: training.selected = None
+                return
+            piece = training.board.piece_at(sq) if sq is not None else None
+            if sq is None or (piece and piece.color == training.board.turn):
+                training.selected = None
+            else:
+                training.selected = start
+                training.click(sq)
+        elif sq != start and (sq is None or not play(start, sq)):
+            selected_square = None
+
     trigger_eval(board)
 
     running = True
@@ -454,11 +512,17 @@ def main():
                 if key == pygame.K_s: save_report()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
-                pos = pygame.mouse.get_pos()
+                pos = event.pos  # ולא המיקום הנוכחי: בגרירה מהירה העכבר כבר במקום אחר
+                drag = None
                 if training.active:
                     if event.button == 1 and not panel.click(pos):
                         sq = square_at(pos, sq_size, offset_x, training.flipped)
-                        if sq is not None: training.click(sq)
+                        piece = training.board.piece_at(sq) if sq is not None else None
+                        if training.waiting and piece and piece.color == training.board.turn:
+                            start_drag(sq, pos, was_selected=training.selected == sq)
+                            training.selected = sq
+                        elif sq is not None:
+                            training.click(sq)
                     continue
                 # לוגיקה צ'קבוקסים
                 ui_start_x = offset_x + board_w + bar_w
@@ -478,19 +542,19 @@ def main():
                     if selected_square is None:
                         if board.piece_at(sq): selected_square = sq
                     else:
-                        m = chess.Move(selected_square, sq)
-                        promo = chess.Move(selected_square, sq, promotion=chess.QUEEN)
-                        target = m if m in board.legal_moves else (promo if promo in board.legal_moves else None)
-                        if target:
-                            # וריאנט צדדי, כדי לא לשנות את המשחק שמנותח
-                            node = node.variation(target) if node.has_variation(target) else node.add_variation(target)
-                            board = node.board();
-                            selected_square = None;
-                            trigger_eval(board)
+                        if play(selected_square, sq):
+                            pass
                         elif board.piece_at(sq) and board.piece_at(sq).color == board.turn:
                             selected_square = sq
                         else:
                             selected_square = None
+                    if event.button == 1 and selected_square == sq and board.color_at(sq) == board.turn:
+                        start_drag(sq, pos)
+
+            if event.type == pygame.MOUSEMOTION and drag and math.dist(event.pos, drag["pos"]) > sq_size * 0.1:
+                drag["lifted"] = True
+            if event.type == pygame.MOUSEBUTTONUP and event.button == 1 and drag:
+                drop(square_at(event.pos, sq_size, offset_x, training.flipped if training.active else flipped))
 
         # דפדוף
         keys = pygame.key.get_pressed()
@@ -507,14 +571,16 @@ def main():
         # מציירים רק אחרי אירוע או כשמשהו השתנה בלי אירוע, אחרת הלוח תופס ליבת מעבד שלמה גם בהמתנה
         view = (win_w, win_h, bar_w, node, score_val, mate, best_move, status,
                 training.message, len(training.history), training.bad_square)
-        if view == last_view and all(e.type == pygame.MOUSEMOTION for e in events): continue
+        lifted = drag["square"] if drag_valid() and drag["lifted"] else None
+        if view == last_view and all(e.type == pygame.MOUSEMOTION and lifted is None for e in events): continue
         last_view = view
 
         # --- ציור ---
         screen.fill((30, 30, 30))
         if training.active:
-            draw_training(screen, training, sq_size, offset_x)
+            draw_training(screen, training, sq_size, offset_x, lifted)
             panel.draw(screen, offset_x + board_w, pygame.Rect(offset_x, 0, board_w, board_w))
+            draw_lifted(screen, training.board, lifted, sq_size)
             pygame.display.flip()
             continue
         draw_board(screen, sq_size, offset_x)
@@ -534,7 +600,7 @@ def main():
             sf.fill((255, 255, 0));
             screen.blit(sf, square_pos(selected_square, sq_size, offset_x, flipped))
 
-        draw_pieces(screen, board, sq_size, offset_x, flipped)
+        draw_pieces(screen, board, sq_size, offset_x, flipped, lifted)
 
         # מעל הכלים, כדי שהחץ לא ייחתך
         if ui_settings["Best Move"]:
@@ -579,6 +645,7 @@ def main():
             label = font_cb.render(text, True, (220, 220, 220))
             screen.blit(label, label.get_rect(center=button.center))
 
+        draw_lifted(screen, board, lifted, sq_size)
         pygame.display.flip()
 
     if report_job:

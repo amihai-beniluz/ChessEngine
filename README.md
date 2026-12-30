@@ -42,7 +42,7 @@ cp stockfish /path/to/ChessEngine/engine/
 
 | Key | Action |
 | --- | --- |
-| click, click | Move a piece (kept as a side variation, so the game itself is not changed) |
+| click, click, or drag | Move a piece (kept as a side variation, so the game itself is not changed) |
 | ← / → | Previous / next move |
 | ↑ / ↓ | Start / end of the game |
 | `V` | Load a PGN from the clipboard, replacing the current game, then analyze it and save it to `games.csv` |
