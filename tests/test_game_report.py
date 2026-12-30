@@ -6,6 +6,9 @@ import re
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from datetime import datetime
+from unittest import mock
 
 import chess
 import chess.pgn
@@ -34,7 +37,13 @@ class FakeEngine:
     def analyse(self, board, limit):
         self.calls += 1
         score, best = next(self.script)
-        return {"score": PovScore(score, chess.WHITE), "pv": [board.parse_san(best)] if best else []}
+        line, pv = board.copy(), []
+        for san in (best or "").split():
+            pv.append(line.push_san(san))
+        return {"score": PovScore(score, chess.WHITE), "pv": pv}
+
+    def close(self):
+        pass
 
 
 class JudgeTest(unittest.TestCase):
@@ -92,6 +101,36 @@ class AnalyzeTest(unittest.TestCase):
         self.assertEqual(len(entries), 2)
         self.assertIn("played: 2.h3?; best: e4; reply: d5; eval: +0.0 → -1.5", entries[0])
         self.assertIn("played: 3.a4? (missed mate); best: e4; reply: -; eval: +M3 → +9.0", entries[1])
+
+    def missed_mate(self, line):
+        """A report where Black (me) had a mate in 2 and played something else."""
+        game = load('[White "x"]\n[Black "Amihai26"]\n[FEN "6k1/5ppp/8/8/1r6/r7/7K/8 b - - 0 30"]\n\n30... h6 *')
+        report = gr.analyze_game(game, "Amihai26", FakeEngine([(Mate(-2), line), (Cp(-900), "Kg1")]))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            gr.print_report(report, gr.report_row(report))
+        return report, out.getvalue()
+
+    def test_missed_mate_shows_the_whole_line(self):
+        report, out = self.missed_mate("Rb2+ Kg1 Ra1#")
+        m = report.mistakes[0]
+        self.assertEqual((m.mate_line_text, m.mate_line_note), ("30...Rb2+ 31.Kg1 Ra1#", ""))
+        self.assertEqual(m.eval_words, "מט ב-2 לשחור → +9.0")
+        self.assertIn("30...h6? (מט ב-2 לשחור → +9.0)\n      30...Rb2+ 31.Kg1 Ra1#\n", out)
+        self.assertIn("eval: +M2 → +9.0", gr.report_row(report)["errors"])     # the CSV format is the same
+
+    def test_missed_mate_with_a_partial_line(self):
+        report, out = self.missed_mate("Rb2+")
+        self.assertEqual(report.mistakes[0].mate_line_note, "רצף חלקי: 1 מתוך 2 מסעים")
+        self.assertIn("30...Rb2+ (רצף חלקי: 1 מתוך 2 מסעים)\n", out)
+
+    def test_mate_words(self):
+        white, black = chess.WHITE, chess.BLACK
+        for score, color, expected in ((Mate(4), white, "מט ב-4 ללבן"), (Mate(-4), white, "מט ב-4 לשחור"),
+                                       (Mate(4), black, "מט ב-4 לשחור"), (Mate(-1), black, "מט ב-1 ללבן"),
+                                       (MateGiven, white, "מט ללבן"), (Mate(0), white, "מט לשחור"),
+                                       (Cp(1200), white, "")):
+            self.assertEqual(gr.mate_words(score, color), expected)
 
     def test_key_move_ignores_huge_losses_in_lost_positions(self):
         node, move = chess.pgn.Game(), chess.Move.from_uci("a2a3")
@@ -157,7 +196,9 @@ class HeaderTest(unittest.TestCase):
         self.assertEqual((info["result"], info["color"], info["termination"]), ("ניצחון", "שחור", "ניצחון על הזמן"))
         self.assertEqual((info["my_rating"], info["opponent_rating"]), ("1524", "1491"))
         self.assertEqual(info["opening"], "1.d4 d5 2.c3 c5 3.e3 Nc6")
-        self.assertEqual((info["date"], info["time"]), ("", ""))
+        now = datetime(2026, 12, 29, 8, 5, tzinfo=gr.LOCAL_TZ)
+        info = gr.game_info(sample(), "Amihai26", now=now)
+        self.assertEqual((info["date"], info["time"], info["time_source"]), ("", "08:05", "run"))
 
     def test_chess_com_export_with_clock_comments(self):
         with open(os.path.join(HERE, "sample_clock.pgn")) as f:
@@ -165,7 +206,7 @@ class HeaderTest(unittest.TestCase):
         self.assertEqual((game.errors, game.end().ply()), ([], 97))
         self.assertTrue(game.end().board().is_checkmate())
         info = gr.game_info(game, "Amihai26")
-        self.assertEqual((info["date"], info["time"]), ("2026-12-21", "19:20"))
+        self.assertEqual((info["date"], info["time"], info["time_source"]), ("2026-12-21", "19:20", "end"))
         self.assertEqual((info["result"], info["termination"], info["my_rating"]), ("הפסד", "מט", "1419"))
         self.assertEqual(info["opening"], "1.c4 e5 2.e3 Nc6 3.Nc3 d5")
         self.assertEqual(info["link"], "https://www.chess.com/game/live/190361458836")
@@ -184,6 +225,28 @@ class HeaderTest(unittest.TestCase):
         winter = info('[Date "2026.12.19"]\n[EndDate "2026.12.19"]\n[EndTime "22:39:10 GMT+0000"]')
         self.assertEqual((winter["date"], winter["time"]), ("2026-12-20", "00:39"))
         self.assertEqual(info('[Date "2026.07.01"]\n[EndTime "12:00:00"]')["time"], "15:00")
+
+        def when(headers):
+            row = info(headers)
+            return row["date"], row["time"], row["time_source"]
+        start = '[Date "2026.12.19"]\n[UTCDate "2026.12.19"]\n[UTCTime "22:10:00"]'
+        self.assertEqual(when(start), ("2026-12-20", "00:10", "start"))
+        self.assertEqual(when(start.replace(".12.", ".07.")), ("2026-07-20", "01:10", "start"))
+        self.assertEqual(when(start + '\n[EndDate "2026.12.19"]\n[EndTime "22:39:10"]'),
+                         ("2026-12-20", "00:39", "end"))
+        for incomplete in ('[UTCTime "22:10:00"]', '[UTCDate "2026.12.19"]', '[UTCDate "2026.12.19"]\n[UTCTime "?"]'):
+            self.assertEqual(when('[Date "2026.12.19"]\n' + incomplete)[::2], ("2026-12-19", "run"))
+
+    def test_games_of_one_run_get_the_same_time(self):
+        games = "".join(f'[White "Amihai26"]\n[Black "x{i}"]\n\n1. e4 *\n\n' for i in range(3))
+        ticks = iter(datetime(2026, 12, 29, 8, minute, tzinfo=gr.LOCAL_TZ) for minute in range(60))
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()), \
+                mock.patch.object(gr, "open_engine", lambda: FakeEngine([(Cp(0), "e4"), (Cp(0), "e5")] * 3)), \
+                mock.patch.object(gr, "datetime", mock.Mock(wraps=datetime, now=lambda tz=None: next(ticks))):
+            path = os.path.join(d, "g.csv")
+            gr.run(io.StringIO(games), "Amihai26", 0.1, path)
+            with open(path, newline="", encoding="utf-8-sig") as f:
+                self.assertEqual([(r["time"], r["time_source"]) for r in csv.DictReader(f)], [("08:00", "run")] * 3)
 
 
 class CsvTest(unittest.TestCase):

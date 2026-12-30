@@ -11,8 +11,8 @@ import threading
 
 from engine_utils import get_engine_path, open_engine
 from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
-                         clocks_at, format_clock, player_color, report_row)
-from training import Panel, Training
+                         clocks_at, format_clock, has_mate, mate_words, player_color, report_row)
+from training import Panel, Training, visual
 
 # תיקון רזולוציה למסכי DPI גבוה (Windows)
 try:
@@ -28,6 +28,7 @@ COLORS = [pygame.Color("#FFFFFF"), pygame.Color("#E0E0E0")]
 IMAGES, ORIGINALS = {}, {}
 LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
+MATE_LINE_COLOR = (200, 160, 245)
 # כשהמקלדת בעברית: האות שעל אותו מקש -> המקש באנגלית
 HEBREW_KEYS = {ord(hebrew): ord(english) for hebrew, english in zip("אכהנרמפדשיע", "tfvbrnpsahg")}
 
@@ -170,24 +171,50 @@ def draw_report_banner(screen, mistake, status, start_x, width, height, y):
     """מציג את הטעות הנוכחית ואת מצב הניתוח מעל רשימת המהלכים; מחזיר את ה-y שמתחתיהם"""
     font = pygame.font.SysFont("Arial", int(height * 0.024), bold=True)
     lines = []
-    if mistake:
-        color = LABEL_COLORS.get(mistake.label, LABEL_COLORS["?"])
-        parts = [mistake.move_text, f"→ best {mistake.best_san}", f"({mistake.eval_text})"]
-        if mistake.missed_mate: parts.append("missed mate")
+
+    def add_wrapped(parts, color, gap):
         line = ""
         for part in parts:
-            joined = f"{line}  {part}" if line else part
+            joined = f"{line}{gap}{part}" if line else part
             if line and font.size(joined)[0] > width - 30:
                 lines.append((line, color))
                 line = part
             else:
                 line = joined
         lines.append((line, color))
+
+    if mistake:
+        color = LABEL_COLORS.get(mistake.label, LABEL_COLORS["?"])
+        before, after = (visual(text) for text in mistake.eval_words.split(" → "))
+        parts = [mistake.move_text, f"→ best {mistake.best_san}", f"({before}", f"→ {after})"]
+        if mistake.missed_mate: parts.append("missed mate")
+        add_wrapped(parts, color, "  ")
+        if mistake.missed_mate:
+            add_wrapped(mistake.mate_line_text.split(" "), MATE_LINE_COLOR, " ")
+            if mistake.mate_line_note: lines.append((visual(mistake.mate_line_note), MATE_LINE_COLOR))
     lines += [(line, (120, 180, 255)) for line in status.splitlines()]
     for text, color in lines:
         screen.blit(font.render(text, True, color), (start_x + 15, y))
         y += font.get_linesize() + 2
     return y + 8 if lines else y
+
+
+def draw_eval_text(screen, score_val, mate, x, width, win_h):
+    """ההערכה בתחתית הסרגל; מט נכתב במילים, מילה בשורה אם אין מקום"""
+    size = int(win_h * 0.018)
+    font = pygame.font.SysFont("Arial", size, True)
+    lines = [f"{score_val:+.1f}"]
+    if mate:
+        text, side = mate.rsplit(" ", 1)
+        lines = [text, side]
+        while size > 6 and max(font.size(visual(line))[0] for line in lines) > width - 2:
+            size -= 1
+            font = pygame.font.SysFont("Arial", size, True)
+    y = win_h - 2 - len(lines) * font.get_linesize()
+    for line in lines:
+        image = font.render(visual(line), True, (120, 120, 120))
+        screen.blit(image, (x + (width - image.get_width()) // 2 if mate else x + 2, y))
+        y += font.get_linesize()
 
 
 def draw_move_list(screen, board, start_x, width, height, mistake=None, status="", margin=0):
@@ -254,6 +281,7 @@ def main():
     board = node.board()
     ui_settings = {"Eval Bar": True, "Best Move": True, "Heat Map": False}
     score_val, best_move = 0.0, None
+    mate = ""  # "מט ב-4 ללבן" כשההערכה היא מט
     last_move_time, move_delay = 0, 180
     selected_square = None
     flipped = False  # True = השחור למטה
@@ -265,13 +293,14 @@ def main():
 
     def trigger_eval(b):
         def bg():
-            nonlocal score_val, best_move
+            nonlocal score_val, best_move, mate
             try:
                 res = engine.analyse(b, chess.engine.Limit(time=0.15))
                 s = res["score"].white()
                 with eval_lock:
                     best_move = res.get("pv")[0] if res.get("pv") else None
-                    score_val = (15.0 if s.mate() > 0 else -15.0) if s.is_mate() else s.score() / 100.0
+                    score_val = (15.0 if has_mate(s) else -15.0) if s.is_mate() else s.score() / 100.0
+                    mate = mate_words(s, chess.WHITE)
             except:
                 pass
 
@@ -476,7 +505,7 @@ def main():
 
         if training.active: training.tick()
         # מציירים רק אחרי אירוע או כשמשהו השתנה בלי אירוע, אחרת הלוח תופס ליבת מעבד שלמה גם בהמתנה
-        view = (win_w, win_h, bar_w, node, score_val, best_move, status,
+        view = (win_w, win_h, bar_w, node, score_val, mate, best_move, status,
                 training.message, len(training.history), training.bad_square)
         if view == last_view and all(e.type == pygame.MOUSEMOTION for e in events): continue
         last_view = view
@@ -520,9 +549,7 @@ def main():
             pygame.draw.rect(screen, (20, 20, 20), (ui_x, 0, bar_w, win_h))
             chance = 1 / (1 + math.exp(-0.4 * score_val))
             pygame.draw.rect(screen, (240, 240, 240), (ui_x, 0 if flipped else win_h * (1 - chance), bar_w, win_h * chance))
-            st = f"{score_val:+.1f}" if abs(score_val) < 10 else f"M{int(abs(score_val))}"
-            txt = pygame.font.SysFont("Arial", int(win_h * 0.018), True).render(st, True, (120, 120, 120))
-            screen.blit(txt, (ui_x + 2, win_h - txt.get_height() - 2))
+            draw_eval_text(screen, score_val, mate, ui_x, bar_w, win_h)
             ui_x += bar_w
 
         # שעונים: היריב למעלה ומי שלמטה בלוח למטה, רק אם יש זמנים ב-PGN

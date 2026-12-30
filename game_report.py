@@ -32,8 +32,9 @@ KEY_MOVE_CAP = 1000     # evals are limited to ±10 when choosing the key move
 COLUMNS = ["date", "result", "my_rating", "color", "opening", "blunders", "mistakes", "inaccuracies",
            "mistake_type", "key_move", "lesson", "opponent", "opponent_rating", "termination", "link",
            "time", "missed_mates", "max_eval", "min_eval", "errors"]
-OLD_COLUMNS = list(COLUMNS)     # before the opening book was added
-COLUMNS += ["book_exit_move", "book_exit_by", "book_expected_move"]
+BOOK_COLUMNS = ["book_exit_move", "book_exit_by", "book_expected_move"]
+OLD_COLUMNS = [COLUMNS, COLUMNS + BOOK_COLUMNS]     # earlier versions of the file, see upgrade_csv
+COLUMNS = COLUMNS + BOOK_COLUMNS + ["time_source"]
 
 WIN, LOSS, DRAW = "ניצחון", "הפסד", "תיקו"
 
@@ -58,6 +59,7 @@ class Mistake:
     reply_san: str = ""             # the opponent's best reply, empty if the game ended
     time_spent: Optional[float] = None  # seconds, None if the PGN has no clock times
     clock_left: Optional[float] = None
+    mate_line: List[chess.Move] = field(default_factory=list)   # the engine's line of a missed mate
 
     @property
     def is_key(self):
@@ -79,6 +81,24 @@ class Mistake:
     @property
     def eval_text(self):
         return f"{format_eval(self.eval_before)} → {format_eval(self.eval_after)}"
+
+    @property
+    def eval_words(self):
+        """Like eval_text, with mates in words. The CSV keeps the short +M4 form."""
+        color = self.node.turn()
+        return f"{score_words(self.eval_before, color)} → {score_words(self.eval_after, color)}"
+
+    @property
+    def mate_line_text(self):
+        return self.node.board().variation_san(self.mate_line).replace(". ", ".")
+
+    @property
+    def mate_line_note(self):
+        """Says that the engine's line stops before the mate; empty if it is complete."""
+        mate_in = self.eval_before.mate()
+        if len(self.mate_line) >= 2 * mate_in - 1:
+            return ""
+        return f"רצף חלקי: {(len(self.mate_line) + 1) // 2} מתוך {mate_in} מסעים"
 
     @property
     def error_text(self):
@@ -119,13 +139,17 @@ class GameReport:
     def key_mistakes(self): return [m for m in self.mistakes if m.is_key]
 
     @property
-    def key_move(self):
+    def key_mistake(self):
         for label in ("??", "?"):
             found = [m for m in self.mistakes if m.counted and m.label == label]
             if found:
-                m = max(found, key=lambda x: x.key_loss)
-                return f"{m.move_text} (best: {m.best_san}, {m.eval_text})"
-        return ""
+                return max(found, key=lambda x: x.key_loss)
+        return None
+
+    @property
+    def key_move(self):
+        m = self.key_mistake
+        return f"{m.move_text} (best: {m.best_san}, {m.eval_text})" if m else ""
 
     @property
     def result(self): return result_text(self.game.headers.get("Result", "*"), self.color)
@@ -142,6 +166,19 @@ def format_eval(score):
         winning = centipawns(score) > 0
         return f"{'+' if winning else '-'}M{abs(score.mate())}"
     return f"{score.score() / 100:+.1f}"
+
+
+def mate_words(score, color):
+    """"מט ב-4 ללבן" for a mate score from `color`'s point of view, or "" if it is not a mate."""
+    if not score.is_mate():
+        return ""
+    winner = color if has_mate(score) else not color
+    moves = f" ב-{abs(score.mate())}" if score.mate() else ""    # 0: the mate is already on the board
+    return f"מט{moves} {'ללבן' if winner == chess.WHITE else 'לשחור'}"
+
+
+def score_words(score, color):
+    return mate_words(score, color) or format_eval(score)
 
 
 def format_clock(seconds):
@@ -238,29 +275,32 @@ def analyze_game(game, player, engine, time_limit=DEFAULT_TIME, end=None, on_pro
 
     report = GameReport(game, player, color, moves=[n.move for n in path[1:]])
     limit = chess.engine.Limit(time=time_limit)
-    evals, prev_score, prev_best = [], None, None
+    evals, prev_score, prev_pv = [], None, []
     for i, node in enumerate(path):
         if on_progress:
             on_progress(i, len(path))
         board = node.board()
         if board.is_checkmate():
             score = chess.engine.PovScore(chess.engine.Mate(0), board.turn).pov(color)
-            best = None
+            pv = []
         elif board.is_stalemate() or board.is_insufficient_material():
-            score, best = chess.engine.Cp(0), None
+            score, pv = chess.engine.Cp(0), []
         else:
             info = engine.analyse(board, limit)
             score = info["score"].pov(color)
-            best = info["pv"][0] if info.get("pv") else None
+            pv = info.get("pv") or []
+        best = pv[0] if pv else None
         if i and path[i - 1].turn() == color:
-            mistake = judge_move(path[i - 1], node.move, prev_best, prev_score, score)
+            mistake = judge_move(path[i - 1], node.move, prev_pv[0] if prev_pv else None, prev_score, score)
             if mistake:
                 mistake.reply_san = board.san(best) if best else ""
                 mistake.clock_left = node.clock()
                 mistake.time_spent = move_time(node, game.headers.get("TimeControl", ""))
+                if mistake.missed_mate:
+                    mistake.mate_line = prev_pv[:2 * prev_score.mate() - 1]
                 report.mistakes.append(mistake)
         evals.append(centipawns(score))
-        prev_score, prev_best = score, best
+        prev_score, prev_pv = score, pv
     report.max_eval, report.min_eval = max(evals), min(evals)
     return report
 
@@ -313,6 +353,24 @@ def end_datetime(game):
     return utc.astimezone(LOCAL_TZ)
 
 
+def start_datetime(game):
+    """UTCDate + UTCTime in local time, or None if one of them is missing."""
+    try:
+        utc = datetime.strptime(f"{header(game, 'UTCDate').replace('-', '.')} {header(game, 'UTCTime')[:8]}",
+                                "%Y.%m.%d %H:%M:%S")
+    except ValueError:
+        return None
+    return utc.replace(tzinfo=timezone.utc).astimezone(LOCAL_TZ)
+
+
+def game_datetime(game, now=None):
+    """(local time, time_source): when the game ended, else when it started, else the time of this run."""
+    for source, found in (("end", end_datetime(game)), ("start", start_datetime(game))):
+        if found:
+            return found, source
+    return now or datetime.now(LOCAL_TZ), "run"
+
+
 def opening_text(game, moves):
     if header(game, "Opening"):
         return " ".join(filter(None, [header(game, "ECO"), header(game, "Opening")]))
@@ -324,15 +382,18 @@ def clean_link(link):
     return link.strip().split("?")[0].rstrip("/")
 
 
-def game_info(game, player, moves=None):
-    """The columns that come from the PGN itself, without any analysis."""
+def game_info(game, player, moves=None, now=None):
+    """The columns that come from the PGN itself, without any analysis.
+
+    now: the time of the run, for games without a time of their own.
+    """
     color = player_color(game, player)
     me, opp = ("White", "Black") if color == chess.WHITE else ("Black", "White")
     result = result_text(game.headers.get("Result", "*"), color)
-    end = end_datetime(game)
+    when, source = game_datetime(game, now)
     date = header(game, "Date").replace(".", "-")
-    if end and header(game, "EndDate"):
-        date = end.strftime("%Y-%m-%d")     # keep the date consistent with the local time
+    if source == "start" or (source == "end" and header(game, "EndDate")):
+        date = when.strftime("%Y-%m-%d")     # keep the date consistent with the local time
     return {
         "date": date,
         "result": result,
@@ -343,7 +404,8 @@ def game_info(game, player, moves=None):
         "opponent_rating": header(game, f"{opp}Elo"),
         "termination": termination_text(header(game, "Termination"), result),
         "link": clean_link(header(game, "Link")),
-        "time": end.strftime("%H:%M") if end else "",
+        "time": when.strftime("%H:%M"),
+        "time_source": source,
     }
 
 
@@ -359,13 +421,13 @@ def book_index():
         return {}
 
 
-def report_row(report):
-    row = game_info(report.game, report.player, report.moves)
+def report_row(report, now=None):
+    row = game_info(report.game, report.player, report.moves, now)
     row.update(blunders=report.blunders, mistakes=report.mistake_count, inaccuracies=report.inaccuracies,
                mistake_type="", key_move=report.key_move, lesson="", missed_mates=report.missed_mates,
                max_eval=f"{report.max_eval / 100:.2f}", min_eval=f"{report.min_eval / 100:.2f}",
                errors=" | ".join(m.error_text for m in report.key_mistakes))
-    row.update(zip(COLUMNS[-3:], book_exit(book_index(), report.moves, report.color)))
+    row.update(zip(BOOK_COLUMNS, book_exit(book_index(), report.moves, report.color)))
     return row
 
 
@@ -382,13 +444,16 @@ def row_key(row):
 
 
 def upgrade_csv(path):
-    """Add the opening book columns to a CSV from before they existed. Keeps a copy in *.bak."""
+    """Add the columns missing from a CSV of an earlier version, empty in the old rows. Keeps a copy in *.bak."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         reader = csv.DictReader(f)
-        if reader.fieldnames != OLD_COLUMNS:
+        if reader.fieldnames not in OLD_COLUMNS:
             return
         rows = list(reader)
-    shutil.copy2(path, path + ".bak")
+    backup, number = path + ".bak", 2
+    while os.path.exists(backup):       # never replace the copy of an earlier upgrade
+        backup, number = f"{path}.bak{number}", number + 1
+    shutil.copy2(path, backup)
     with open(path + ".tmp", "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.DictWriter(f, COLUMNS, restval="")
         writer.writeheader()
@@ -441,14 +506,20 @@ def read_games(stream):
 def print_report(report, row):
     print(f"{row['date']} vs {row['opponent']}: {row['result']} | ??: {report.blunders}  "
           f"?: {report.mistake_count}  ?!: {report.inaccuracies}")
-    print(f"  Key move: {report.key_move or '-'}")
+    key = report.key_mistake
+    print(f"  Key move: {key.move_text} (best: {key.best_san}, {key.eval_words})" if key else "  Key move: -")
     if report.missed_mates:
-        missed = ", ".join(f"{m.move_text} (best: {m.best_san})" for m in report.mistakes if m.missed_mate)
-        print(f"  Missed mates: {report.missed_mates}: {missed}")
+        print(f"  Missed mates: {report.missed_mates}")
+        for m in report.mistakes:
+            if m.missed_mate:
+                note = f" ({m.mate_line_note})" if m.mate_line_note else ""
+                print(f"    {m.move_text} ({m.eval_words})")
+                print(f"      {m.mate_line_text}{note}")
 
 
 def run(stream, player, time_limit, csv_path):
     reports, skipped = [], 0
+    now = datetime.now(LOCAL_TZ)        # one time for all the games of this run
     keys = read_keys(csv_path)
     engine = open_engine()
     try:
@@ -456,7 +527,7 @@ def run(stream, player, time_limit, csv_path):
             try:
                 if game.errors:
                     raise ValueError(f"bad PGN: {game.errors[0]}")
-                if row_key(game_info(game, player)) in keys:
+                if row_key(game_info(game, player, now=now)) in keys:
                     print(f"Game {number}: already in {os.path.basename(csv_path)}, skipped")
                     skipped += 1
                     continue
@@ -467,7 +538,7 @@ def run(stream, player, time_limit, csv_path):
                 print(f"Game {number}: skipped, {e}")
                 skipped += 1
                 continue
-            row = report_row(report)
+            row = report_row(report, now)
             append_row(csv_path, row)
             keys.add(row_key(row))
             reports.append(report)

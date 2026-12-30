@@ -76,7 +76,12 @@ A file may contain many games. Games already in the CSV are skipped.
   forced mate is close to ±100.
 - `??` loses at least 2.5, `?` 1.2 and `?!` 0.6. A `??` that did not change the state of the game
   (winning from +2, losing from -2, otherwise equal) counts as `?`.
-- A missed forced mate is counted in `missed_mates`, and as a blunder only if it changed the state.
+- A missed forced mate is counted in `missed_mates`, and as a blunder only if it changed the state. The
+  text output and the board show it as `מט ב-4 ללבן` with the engine's whole line to the mate, or
+  `רצף חלקי` if the engine gave only a part of it. The CSV keeps the short form, `+M4`.
+- `time` is when the game ended, in Israel time. `time_source` says where it came from: `end` (`EndTime`),
+  `start` (`UTCDate` and `UTCTime`, if there is no end time) or `run` (the time of the analysis, if the PGN
+  has neither). It is empty in games from before this column.
 - `errors` lists every counted `??` and `?` and every missed mate, separated by ` | `:
   `FEN: <position before my move>; played: 26...a5??; best: Ng5; reply: <opponent's best reply>; eval: +4.3 → +0.2; time: 2.0s; clock: 9:52`
   (`time` is how long I thought, `clock` is what I had left; `-` if the PGN has no clock times)
@@ -86,8 +91,9 @@ A file may contain many games. Games already in the CSV are skipped.
 
 - `book_exit_move`, `book_exit_by` and `book_expected_move` say where the game left the opening book:
   the move, who played it (`אני` / `יריב`, or `סוף הקו` if the whole line was played), and the book's
-  moves there. Positions are compared, not move orders. A CSV from before these columns is upgraded once,
-  with a copy in `games.csv.bak`; the old games stay empty there.
+  moves there. Positions are compared, not move orders.
+- A CSV from before the book columns or `time_source` is upgraded before the next game is added, with a copy
+  in `games.csv.bak` (or `.bak2` and so on, if there is one already); the old games stay empty there.
 
 ## Opening trainer
 

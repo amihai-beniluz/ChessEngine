@@ -80,17 +80,29 @@ class StoreTest(unittest.TestCase):
 
 class UpgradeTest(unittest.TestCase):
     def test_old_csv_gets_the_new_columns(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, "games.csv")
-            old = dict.fromkeys(gr.OLD_COLUMNS, "x") | {"link": "https://www.chess.com/game/1"}
-            with open(path, "w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.DictWriter(f, gr.OLD_COLUMNS)
-                writer.writeheader()
-                writer.writerow(old)
-            self.assertEqual(gr.read_keys(path), {("link", "1")})
-            with open(path, newline="", encoding="utf-8-sig") as f:
-                self.assertEqual(list(csv.DictReader(f)), [old | dict.fromkeys(gr.COLUMNS[-3:], "")])
-            self.assertTrue(os.path.exists(path + ".bak"))
+        for columns in gr.OLD_COLUMNS:
+            with self.subTest(columns=len(columns)), tempfile.TemporaryDirectory() as folder:
+                path = os.path.join(folder, "games.csv")
+                old = dict.fromkeys(columns, "x, \"y\"") | {"link": "https://www.chess.com/game/1"}
+                with open(path, "w", newline="", encoding="utf-8-sig") as f:
+                    writer = csv.DictWriter(f, columns)
+                    writer.writeheader()
+                    writer.writerow(old)
+                with open(path, "rb") as f:
+                    original = f.read()
+                with open(path + ".bak", "w") as f:
+                    f.write("an earlier backup")
+                new = {"link": "https://www.chess.com/game/2", "time_source": "run"}
+                self.assertTrue(gr.append_row(path, new))       # the first append upgrades the file
+                self.assertFalse(gr.append_row(path, old))
+                empty = dict.fromkeys(gr.COLUMNS, "")
+                with open(path, newline="", encoding="utf-8-sig") as f:
+                    reader = csv.DictReader(f)
+                    self.assertEqual((reader.fieldnames, list(reader)), (gr.COLUMNS, [empty | old, empty | new]))
+                with open(path + ".bak2", "rb") as f:
+                    self.assertEqual(f.read(), original)
+                with open(path + ".bak") as f:
+                    self.assertEqual(f.read(), "an earlier backup")
 
 
 if __name__ == "__main__":
