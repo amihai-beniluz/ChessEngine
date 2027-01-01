@@ -13,6 +13,7 @@ from engine_utils import get_engine_path, open_engine
 from game_report import (DEFAULT_CSV, DEFAULT_PLAYER, DEFAULT_TIME, analyze_game, append_row,
                          clocks_at, format_clock, has_mate, mate_words, player_color, report_row)
 from training import Panel, Training, visual
+from update_games import Updater
 
 # תיקון רזולוציה למסכי DPI גבוה (Windows)
 try:
@@ -30,7 +31,7 @@ LIVE_ARROW, REPORT_ARROW = (60, 160, 70, 190), (140, 70, 215, 200)
 LABEL_COLORS = {"??": (235, 70, 70), "?": (255, 150, 40)}
 MATE_LINE_COLOR = (200, 160, 245)
 # כשהמקלדת בעברית: האות שעל אותו מקש -> המקש באנגלית
-HEBREW_KEYS = {ord(hebrew): ord(english) for hebrew, english in zip("אכהנרמפדשיע", "tfvbrnpsahg")}
+HEBREW_KEYS = {ord(hebrew): ord(english) for hebrew, english in zip("אכהנרמפדשיעו", "tfvbrnpsahgu")}
 
 
 def load_images(sq_size):
@@ -67,7 +68,7 @@ def square_at(pos, sq_size, offset_x, flipped):
 
 
 def button_rect(ui_x, win_h, row):
-    w = int(win_h * 0.1)
+    w = int(win_h * 0.115)
     return pygame.Rect(ui_x + int(win_h * SIDEBAR_WIDTH_RATIO) - w - 10, win_h - 122 + row * 35, w, 26)
 
 
@@ -300,6 +301,7 @@ def main():
     report, report_job, status = None, None, ""
     training = Training()  # אימון פתיחות באותו חלון; המשחק שעל הלוח נשאר כמו שהוא
     panel = Panel(training)
+    updater = Updater()  # מוסיף לטבלה את המשחקים החסרים מ-Chess.com
 
     def trigger_eval(b):
         def bg():
@@ -510,6 +512,7 @@ def main():
                 if key == pygame.K_n: jump_to_mistake(1)
                 if key == pygame.K_p: jump_to_mistake(-1)
                 if key == pygame.K_s: save_report()
+                if key == pygame.K_u: updater.start()
 
             if event.type == pygame.MOUSEBUTTONDOWN:
                 pos = event.pos  # ולא המיקום הנוכחי: בגרירה מהירה העכבר כבר במקום אחר
@@ -535,6 +538,7 @@ def main():
                 if button_rect(ui_start_x, win_h, 1).collidepoint(pos):
                     training.open()
                     continue
+                if button_rect(ui_start_x, win_h, 2).collidepoint(pos): updater.start()
 
                 # לוגיקה לוח
                 sq = square_at(pos, sq_size, offset_x, flipped)
@@ -565,11 +569,13 @@ def main():
                 board); last_move_time = pygame.time.get_ticks()
 
         if report_job: collect_report()
+        updater.collect()
+        messages = "\n".join(filter(None, (status, updater.status)))
         mistake = next((m for m in report.key_mistakes if m.node is node), None) if report else None
 
         if training.active: training.tick()
         # מציירים רק אחרי אירוע או כשמשהו השתנה בלי אירוע, אחרת הלוח תופס ליבת מעבד שלמה גם בהמתנה
-        view = (win_w, win_h, bar_w, node, score_val, mate, best_move, status,
+        view = (win_w, win_h, bar_w, node, score_val, mate, best_move, messages,
                 training.message, len(training.history), training.bad_square)
         lifted = drag["square"] if drag_valid() and drag["lifted"] else None
         if view == last_view and all(e.type == pygame.MOUSEMOTION and lifted is None for e in events): continue
@@ -622,7 +628,7 @@ def main():
         first = game.next()
         has_clocks = first is not None and first.clock() is not None
         clock_h = int(win_h * 0.065)
-        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, status, clock_h if has_clocks else 0)
+        draw_move_list(screen, board, ui_x, win_w - ui_x, win_h, mistake, messages, clock_h if has_clocks else 0)
         if has_clocks:
             clocks = clocks_at(node)
             for color, y in ((flipped, 10), (not flipped, win_h - 130 - clock_h)):
@@ -639,7 +645,7 @@ def main():
             if ui_settings[k]: pygame.draw.rect(screen, (0, 200, 0), r.inflate(-10, -10))
             screen.blit(font_cb.render(k, True, (200, 200, 200)), (r.x + 30, r.y))
 
-        for row, text in enumerate(("Flip (B)", "Train (T)")):
+        for row, text in enumerate(("Flip (B)", "Train (T)", "Update (U)")):
             button = button_rect(ui_x, win_h, row)
             pygame.draw.rect(screen, (75, 75, 75), button, border_radius=5)
             label = font_cb.render(text, True, (220, 220, 220))
@@ -651,6 +657,7 @@ def main():
     if report_job:
         report_job["cancel"].set()
         report_job["thread"].join(timeout=3)
+    updater.close()
     training.judge.close()
     engine.quit();
     pygame.quit()

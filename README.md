@@ -1,7 +1,7 @@
 # ChessEngine
 
 A pygame analysis board with a local Stockfish, plus a report that finds the mistakes in my
-Chess.com games and logs every game to `games.csv`. Everything runs locally.
+Chess.com games and logs every game to `games.csv`. The analysis runs locally.
 
 ## Setup
 
@@ -50,6 +50,7 @@ cp stockfish /path/to/ChessEngine/engine/
 | `R` | Analyze the loaded game again |
 | `N` / `P` | Next / previous mistake of mine (`??`, `?`, missed mates) |
 | `S` | Save again, if the automatic save failed |
+| `U` or the Update button | Add the games missing from `games.csv`, see below |
 | `F` | Fullscreen |
 | `T` or the Train button | Opening training in the same window; `T` or `Esc` goes back to the game |
 
@@ -60,6 +61,11 @@ analysis ends cancels it, and that game is not saved.
 
 If the PGN has clock times, both clocks are shown next to the board for the current position, with the
 time each player spent on their last move. The side to move is highlighted.
+
+The Update button downloads my rapid games from the public Chess.com API, and analyzes and saves every one
+played since the last update that is not in `games.csv`, in its place by time. The first update starts from the
+first game in the table. This is the only part that uses the internet. It runs in the background, and if the
+board is closed in the middle, the next update continues. The time of the last update is in `data/last_update.json`.
 
 On a mistake, the purple arrow is the best move from the report. The green arrow is the live engine.
 
